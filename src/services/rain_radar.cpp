@@ -673,8 +673,15 @@ bool blendInto(uint16_t* pixels, int w, int h) {
     uint8_t g8 = kClasses[i].g;
     uint8_t b8 = kClasses[i].b;
     if (light_map && i < 3) {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+      // The three greens become teal: to the owner's red-green colour blindness the
+      // greens were the same olive as the orange airliners and the pale parks. Teal
+      // stays apart from both (and from the blue helicopters) in a deuteranopia check.
+      static const uint8_t kLightGreens[3][3] = {{0, 120, 130}, {0, 95, 110}, {0, 70, 90}};
+#else
       // The three greens: a deeper, bluer green that reads against park green.
       static const uint8_t kLightGreens[3][3] = {{20, 190, 60}, {0, 150, 50}, {0, 110, 40}};
+#endif
       r8 = kLightGreens[i][0];
       g8 = kLightGreens[i][1];
       b8 = kLightGreens[i][2];

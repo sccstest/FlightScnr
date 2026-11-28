@@ -208,6 +208,15 @@ void initPalette() {
       // Crimson is too close to the military red; airliners go deep amber instead.
       radar::kColorAircraft = tft.color565(165, 80, 0);
     }
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+    // Colour-blind-friendly (the owner is red-green colour blind): deep amber and red
+    // were the same brown to him. Airliners go a lighter orange, military a much
+    // darker red (and get corner brackets, see drawMilitaryBrackets), so they differ
+    // by lightness. Checked with a Machado deuteranopia / protanopia simulation: every
+    // pair of classes is at least ~21 dE2000 apart (was 1.6 for amber vs red).
+    radar::kColorAircraft = tft.color565(195, 110, 0);
+    radar::kColorTypeMilitary = tft.color565(135, 30, 0);
+#endif
   } else {
     radar::kColorBackground = tft.color565(radar::kBgR, radar::kBgG, radar::kBgB);
     radar::kColorGrid = tft.color565(accent.grid_r, accent.grid_g, accent.grid_b);
@@ -224,6 +233,12 @@ void initPalette() {
     radar::kColorTypeMilitary = tft.color565(255, 50, 40);
     radar::kColorTypeHelicopter = tft.color565(64, 170, 255);
     radar::kColorTypePrivate = tft.color565(235, 235, 235);
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+    // Colour-blind-friendly: golden yellow airliners against a deeper red military,
+    // so the two differ by lightness, not by red vs green.
+    radar::kColorAircraft = tft.color565(245, 200, 30);
+    radar::kColorTypeMilitary = tft.color565(200, 40, 30);
+#endif
   }
   // Sweep matches rings / crosshairs (same accent as the static grid).
   radar::kColorSweep = radar::kColorGrid;
@@ -382,6 +397,7 @@ struct PlaneView {
   bool highlighted = false;  ///< blinks (alert classes, watch list, notable...)
   bool notable = false;
   bool emergency = false;
+  bool military = false;     ///< type colors on and military: gets corner brackets (4C)
   bool tag_on_right = false;
   uint8_t tag_tier = label_layout::kTierHidden;
   uint8_t lines = 0;
@@ -749,6 +765,10 @@ void refreshPlaneViews() {
     v.dist_sq = distSqFromCenter(v.x, v.y);
     v.disp_track = displayTrackDeg(p.track_deg);
     v.base_color = aircraftBaseColor(p);
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+    v.military = services::alert::typeColorsEnabled() &&
+                 services::alert::trafficClass(p) == services::alert::TrafficClass::Military;
+#endif
     v.emergency = p.isEmergencySquawk();
     v.highlighted = inside && services::alert::isHighlighted(p);
     const char* notable_tag = nullptr;
@@ -1398,6 +1418,28 @@ uint16_t viewColor(const PlaneView& v, bool pulse_on) {
                                                 : radar::kColorAlertMilitary;
 }
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+/**
+ * Military marker that does not depend on color: four corner brackets ("target box")
+ * around the icon, in the icon's color. The owner is red-green colour blind, so the
+ * red military icon alone could pass for an airliner. Stays inside symbolBounds().
+ */
+void drawMilitaryBrackets(int cx, int cy, uint16_t color) {
+  const float hw = ui::scf(1.1f);
+  const int stroke = static_cast<int>(ceilf(hw)) + 1;
+  const int half = std::min(aircraftSymbolHalfPx() + ui::sc(3), symbolBoundHalfPx() - stroke);
+  const int leg = ui::sc(8);
+  for (int sx = -1; sx <= 1; sx += 2) {
+    for (int sy = -1; sy <= 1; sy += 2) {
+      const int x = cx + sx * half;
+      const int y = cy + sy * half;
+      s_draw->drawWideLine(x, y, x - sx * leg, y, hw, color);
+      s_draw->drawWideLine(x, y, x, y - sy * leg, hw, color);
+    }
+  }
+}
+#endif
+
 /**
  * Planes, tags and overlays from the cached views, in their fixed stacking order.
  * The overhead sign is drawn as it stands: it picks its plane in
@@ -1421,8 +1463,13 @@ void drawAircraftLayer() {
   for (size_t d = 0; d < s_sym_order_count; ++d) {
     const PlaneView& v = s_views[s_sym_order[d]];
     paintItem(symbolBounds(v), [&] {
-      aircraft_symbol::draw(*s_draw, v.x, v.y, v.disp_track, viewColor(v, pulse_on),
-                            &planes[v.index]);
+      const uint16_t color = viewColor(v, pulse_on);
+      aircraft_symbol::draw(*s_draw, v.x, v.y, v.disp_track, color, &planes[v.index]);
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+      if (v.military) {
+        drawMilitaryBrackets(v.x, v.y, color);
+      }
+#endif
     });
   }
   if (!ui::displayPrefsHideBlipDetails()) {

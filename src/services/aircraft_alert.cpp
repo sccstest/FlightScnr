@@ -664,7 +664,13 @@ void checkNewAircraft(const services::adsb::Aircraft* list, size_t count) {
                                     : fired_private ? ui::AlertFlashKind::Private
                                     : fired_overhead ? ui::AlertFlashKind::Overhead
                                                      : ui::AlertFlashKind::Tracked;
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+    // An emergency gets its own ring (fast double flash), ahead of every other kind,
+    // so it is never mistaken for a watched plane by color alone.
+    ui::alertFlashStart(fired_emergency ? ui::AlertFlashKind::Emergency : kind);
+#else
     ui::alertFlashStart(kind);
+#endif
 #if !FLIGHTSCNR_HAS_HAPTIC
     // Speaker boards play the matching chime; piezo boards ignore the kind (triple beep).
     using hardware::chime::Kind;
@@ -676,6 +682,7 @@ void checkNewAircraft(const services::adsb::Aircraft* list, size_t count) {
         case ui::AlertFlashKind::Private:    chime = Kind::Private; break;
         case ui::AlertFlashKind::Overhead:   chime = Kind::Overhead; break;
         case ui::AlertFlashKind::Tracked:    chime = Kind::Tracked; break;
+        default: break;
       }
     }
     hardware::buzzerAlert(chime);

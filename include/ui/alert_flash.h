@@ -11,10 +11,16 @@ enum class AlertFlashKind : uint8_t {
   Private,
   Overhead,
   Notable,  // "go outside and look": magenta / gold alternating ring (4C)
+  /** 4C only: emergency squawk. A fast double flash (white, then red) instead of the
+   *  steady blink, so it never depends on telling colors apart. Other boards keep
+   *  reporting emergencies as Tracked. */
+  Emergency,
 };
 
 /** Start a 10s blinking ring: red military, blue helicopter, white private,
- *  green for other tracked (watch-list / emergency) aircraft. */
+ *  green for other tracked (watch-list / emergency) aircraft. On the 4C (colour-blind
+ *  friendly): watched planes get a black-and-white dashed ring and emergencies the
+ *  Emergency double flash; every ring has a dark inner edge so it shows on light maps. */
 void alertFlashStart(AlertFlashKind kind);
 
 /** True while the red ring flash window is active. */

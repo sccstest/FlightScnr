@@ -90,11 +90,12 @@ double simNowS() { return static_cast<double>(millis()) / 1000.0; }
 
 // ---------------------------------------------------------------------------
 // Fake aircraft (TEMPORARY test aid for the notable-aircraft alarm; sim only):
-//   --fake-plane SEC:TYPE:CALLSIGN:REG[:MIL[:BEARING[:MILES[:HEADING[:KNOTS[:HEX]]]]]]
+//   --fake-plane SEC:TYPE:CALLSIGN:REG[:MIL[:BEARING[:MILES[:HEADING[:KNOTS[:HEX[:SQUAWK]]]]]]]
 // From SEC seconds on, every adsb.fi response gets one extra aircraft that starts
 // MILES (default 15) from home on BEARING (default 270, i.e. west of home) and flies
 // HEADING (default 90) at KNOTS (default 240), offset 1 mi to the right of a direct
-// line, at 6500 ft. MIL=1 sets dbFlags military. Repeat the flag for more planes.
+// line, at 6500 ft. MIL=1 sets dbFlags military. SQUAWK (default 4512) can be 7700 to
+// test the emergency alert. Repeat the flag for more planes.
 // Example: --fake-plane 5:P3:NOAA42:N42RF
 // ---------------------------------------------------------------------------
 namespace {
@@ -107,6 +108,7 @@ struct FakePlane {
   int mil = 0;
   double bearing = 270, miles = 15, heading = 90, knots = 240;
   char hex[8] = "";
+  char squawk[8] = "4512";
 };
 
 const std::vector<FakePlane>& fakePlanes() {
@@ -138,6 +140,9 @@ const std::vector<FakePlane>& fakePlanes() {
         snprintf(p.hex, sizeof(p.hex), "%s", f[9].c_str());  // real airframe: gets its photo
       } else {
         snprintf(p.hex, sizeof(p.hex), "%06x", 0xfa0000u + static_cast<unsigned>(out.size()));
+      }
+      if (f.size() > 10 && !f[10].empty()) {
+        snprintf(p.squawk, sizeof(p.squawk), "%s", f[10].c_str());
       }
       printf("[sim] fake plane %s %s %s from %.0f s: %.0f mi at %.0f deg, hdg %.0f, %.0f kt\n",
              p.type, p.callsign, p.reg, p.at_s, p.miles, p.bearing, p.heading, p.knots);
@@ -173,10 +178,10 @@ void injectFakePlanes(const std::string& url, std::vector<uint8_t>* body) {
     snprintf(obj, sizeof(obj),
              "{\"hex\":\"%s\",\"flight\":\"%-8s\",\"r\":\"%s\",\"t\":\"%s\",\"dbFlags\":%d,"
              "\"alt_baro\":6500,\"gs\":%.1f,\"track\":%.1f,\"true_heading\":%.1f,"
-             "\"category\":\"A5\",\"squawk\":\"4512\",\"lat\":%.6f,\"lon\":%.6f,"
+             "\"category\":\"A5\",\"squawk\":\"%s\",\"lat\":%.6f,\"lon\":%.6f,"
              "\"baro_rate\":0},",
              p.hex, p.callsign, p.reg, p.type, p.mil ? 1 : 0, p.knots, p.heading, p.heading,
-             lat, lon);
+             p.squawk, lat, lon);
     extra += obj;
   }
   if (extra.empty()) return;
