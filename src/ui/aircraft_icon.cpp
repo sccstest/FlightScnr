@@ -24,6 +24,7 @@
 #endif
 #include "hardware/aa_raster.h"
 #include "hardware/plane_gfx.h"
+#include "hardware/row_clip.h"
 #include "services/adsb_client.h"
 
 namespace ui::aircraft_icon {
@@ -270,6 +271,12 @@ struct MaskEntry {
   Span* spans = nullptr;  // PSRAM
   uint16_t count = 0;
   uint16_t capacity = 0;
+  /** Every pixel draw() touches for this entry (spans and shadow), [x0, x1) x [y0, y1)
+   *  from the center. */
+  int8_t ext_x0 = 0;
+  int8_t ext_y0 = 0;
+  int8_t ext_x1 = 0;
+  int8_t ext_y1 = 0;
 #if FS_ICON_SHADOW
   /** Shadow runs, then one alpha byte per run pixel (PSRAM, one allocation). */
   uint8_t* shadow = nullptr;
@@ -388,6 +395,20 @@ ByteBuf s_cov;     ///< icon coverage, (2R+1)^2
 ByteBuf s_blur;    ///< shadow grid, two planes of (2R+1+4*blur)^2
 ByteBuf s_shadow;  ///< runs + alphas being built
 uint8_t s_shadow_strength = 255;
+/** Shadow alpha as drawn for each stored alpha: (a * peak + 127) / 255, for the peak
+ *  it was filled for (no divide per pixel). */
+uint8_t s_shadow_lut[256];
+uint32_t s_shadow_lut_peak = UINT32_MAX;
+
+const uint8_t* shadowLut(uint32_t peak) {
+  if (peak != s_shadow_lut_peak) {
+    for (uint32_t a = 0; a < 256; ++a) {
+      s_shadow_lut[a] = static_cast<uint8_t>((a * peak + 127u) / 255u);
+    }
+    s_shadow_lut_peak = peak;
+  }
+  return s_shadow_lut;
+}
 
 /** Shadow runs for the coverage in s_cov (radius R) into s_shadow. Returns the run
  *  count and sets *bytes, or -1 when out of memory / offsets overflow int8. */
@@ -610,7 +631,8 @@ struct ShadowView {
  *  hold or memory ran out. */
 
 bool masksFor(uint8_t category, const uint8_t* alpha, int side, int base_side,
-              int heading_step, SpanView* view, ShadowView* shadow, bool* built) {
+              int heading_step, SpanView* view, ShadowView* shadow, bool* built,
+              Extent* ext = nullptr) {
   *built = false;
   // Span offsets are int8: radius = (side + 1) / 2 + 1 must stay below 127.
   if (side > 240) {
@@ -626,6 +648,9 @@ bool masksFor(uint8_t category, const uint8_t* alpha, int side, int base_side,
 #if FS_ICON_SHADOW
       *shadow = ShadowView{e.shadow, e.shadow_runs};
 #endif
+      if (ext != nullptr) {
+        *ext = Extent{e.ext_x0, e.ext_y0, e.ext_x1, e.ext_y1};
+      }
       return true;
     }
     if (!e.used) {
@@ -650,6 +675,32 @@ bool masksFor(uint8_t category, const uint8_t* alpha, int side, int base_side,
   if (s_build.failed || n > 0xFFFF) {
     return false;
   }
+  // What draw() will touch: the spans, then (4C) the shadow runs.
+  int ex0 = 0;
+  int ey0 = 0;
+  int ex1 = 0;
+  int ey1 = 0;
+  bool any = false;
+  auto grow = [&](int x0, int y, int len) {
+    if (len <= 0) {
+      return;
+    }
+    if (!any) {
+      ex0 = x0;
+      ex1 = x0 + len;
+      ey0 = y;
+      ey1 = y + 1;
+      any = true;
+      return;
+    }
+    ex0 = std::min(ex0, x0);
+    ex1 = std::max(ex1, x0 + len);
+    ey0 = std::min(ey0, y);
+    ey1 = std::max(ey1, y + 1);
+  };
+  for (size_t i = 0; i < n; ++i) {
+    grow(s_build.data[i].x0, s_build.data[i].dy, s_build.data[i].len);
+  }
 #if FS_ICON_SHADOW
   // A shadow that cannot be built (no memory) is left out; the icon still draws.
   uint32_t shadow_bytes = 0;
@@ -670,6 +721,10 @@ bool masksFor(uint8_t category, const uint8_t* alpha, int side, int base_side,
       memcpy(victim->shadow, s_shadow.data, shadow_bytes);
       victim->shadow_runs = static_cast<uint16_t>(shadow_runs);
       victim->shadow_bytes = shadow_bytes;
+      const ShadowRun* runs = reinterpret_cast<const ShadowRun*>(victim->shadow);
+      for (int i = 0; i < shadow_runs; ++i) {
+        grow(runs[i].x0, runs[i].dy, runs[i].len);
+      }
     }
   }
 #endif
@@ -698,6 +753,14 @@ bool masksFor(uint8_t category, const uint8_t* alpha, int side, int base_side,
   victim->side = static_cast<uint8_t>(side);
   victim->heading_step = static_cast<uint8_t>(heading_step);
   victim->stamp = s_mask_clock;
+  // Offsets fit int8 like the spans' (radius < 127; buildShadow() checks its reach).
+  victim->ext_x0 = static_cast<int8_t>(ex0);
+  victim->ext_y0 = static_cast<int8_t>(ey0);
+  victim->ext_x1 = static_cast<int8_t>(std::min(ex1, 127));
+  victim->ext_y1 = static_cast<int8_t>(std::min(ey1, 127));
+  if (ext != nullptr) {
+    *ext = Extent{victim->ext_x0, victim->ext_y0, victim->ext_x1, victim->ext_y1};
+  }
   *built = true;
   *view = SpanView{victim->spans, victim->count};
 #if FS_ICON_SHADOW
@@ -706,11 +769,44 @@ bool masksFor(uint8_t category, const uint8_t* alpha, int side, int base_side,
   return true;
 }
 
+/** The cached mask's heading step for a heading. */
+int headingStep(float heading_deg) {
+  const float heading = std::isfinite(heading_deg) ? heading_deg : 0.0f;
+  int step =
+      static_cast<int>(lroundf(heading / static_cast<float>(kHeadingStepDeg))) % kHeadingSteps;
+  if (step < 0) {
+    step += kHeadingSteps;
+  }
+  return step;
+}
+
 }  // namespace
 
+bool extent(uint8_t category, int base_side_px, float heading_deg, Extent* out) {
+  if (!hasIcon(category) || base_side_px < 8 || out == nullptr) {
+    return false;
+  }
+  const data::aircraft_icons::IconBlob* blob = &data::aircraft_icons::kIcons[category];
+  const uint8_t* alpha = reinterpret_cast<const uint8_t*>(pgm_read_ptr(&blob->alpha));
+  const int side = drawSide(base_side_px, pgm_read_word(&blob->scale_x100));
+  bool built = false;
+  SpanView view{nullptr, 0};
+  ShadowView shadow;
+  const uint32_t t0 = micros();
+  if (!masksFor(category, alpha, side, base_side_px, headingStep(heading_deg), &view, &shadow,
+                &built, out)) {
+    return false;
+  }
+  if (built) {
+    gfx_perf::add(gfx_perf::Kind::IconMiss, micros() - t0);
+  }
+  return true;
+}
+
 bool draw(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
-          uint8_t category, int base_side_px) {
-  if (!hasIcon(category) || base_side_px < 8) {
+          uint8_t category, int base_side_px, const hardware::RowClip* clip) {
+  if (!hasIcon(category) || base_side_px < 8 ||
+      (clip != nullptr && gfx.framebuffer() == nullptr)) {
     return false;
   }
   const uint32_t t0 = micros();
@@ -719,13 +815,7 @@ bool draw(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
   const uint8_t* alpha =
       reinterpret_cast<const uint8_t*>(pgm_read_ptr(&blob->alpha));
   const int side = drawSide(base_side_px, pgm_read_word(&blob->scale_x100));
-
-  float heading = std::isfinite(heading_deg) ? heading_deg : 0.0f;
-  int heading_step =
-      static_cast<int>(lroundf(heading / static_cast<float>(kHeadingStepDeg))) % kHeadingSteps;
-  if (heading_step < 0) {
-    heading_step += kHeadingSteps;
-  }
+  const int heading_step = headingStep(heading_deg);
 
   bool built = false;
   SpanView view{nullptr, 0};
@@ -744,6 +834,8 @@ bool draw(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
     // Shadow first, under the icon. Darkens what is already there (map, earlier planes).
     const uint32_t peak = kShadowPeak * s_shadow_strength / 255u;
     if (shadow.runs > 0 && peak > 0) {
+      const uint8_t* lut = shadowLut(peak);
+      hardware::ClipCursor cursor(clip);
       const ShadowRun* runs = reinterpret_cast<const ShadowRun*>(shadow.data);
       const uint8_t* a = shadow.data + shadow.runs * sizeof(ShadowRun);
       for (size_t i = 0; i < shadow.runs; ++i) {
@@ -755,38 +847,30 @@ bool draw(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
           continue;
         }
         const int x_first = cx + r.x0;
-        const int x0 = std::max(0, x_first);
-        const int x1 = std::min(fb_w, x_first + r.len);
         uint16_t* row = fb + static_cast<size_t>(y) * static_cast<size_t>(fb_w);
-        for (int x = x0; x < x1; ++x) {
-          const uint32_t sa = (ra[x - x_first] * peak + 127u) / 255u;
-          row[x] = hardware::aa::blend565(kShadowColor, row[x], sa);
-        }
+        cursor.run(y, std::max(0, x_first), std::min(fb_w, x_first + r.len), [&](int x0, int x1) {
+          for (int x = x0; x < x1; ++x) {
+            row[x] = hardware::aa::blend565(kShadowColor, row[x], lut[ra[x - x_first]]);
+          }
+        });
       }
     }
 #endif
+    hardware::ClipCursor cursor(clip);
     for (const Span& s : view) {
       const int y = cy + s.dy;
       if (y < 0 || y >= fb_h) {
         continue;
       }
-      int x0 = cx + s.x0;
-      int x1 = x0 + s.len;
-      if (x0 < 0) {
-        x0 = 0;
-      }
-      if (x1 > fb_w) {
-        x1 = fb_w;
-      }
-      if (x0 >= x1) {
-        continue;
-      }
+      const int x_first = cx + s.x0;
       uint16_t* row = fb + static_cast<size_t>(y) * static_cast<size_t>(fb_w);
-      if (s.a == 255) {
-        std::fill_n(row + x0, static_cast<size_t>(x1 - x0), color);
-      } else {
-        row[x0] = hardware::aa::blend565(color, row[x0], s.a);
-      }
+      cursor.run(y, std::max(0, x_first), std::min(fb_w, x_first + s.len), [&](int x0, int x1) {
+        if (s.a == 255) {
+          std::fill_n(row + x0, static_cast<size_t>(x1 - x0), color);
+        } else {
+          row[x0] = hardware::aa::blend565(color, row[x0], s.a);
+        }
+      });
     }
   } else if (Arduino_TFT::pixelAlign2()) {
     // Panels that snap writes to a 2x2 grid (CO5300): keep the old pixel-by-pixel

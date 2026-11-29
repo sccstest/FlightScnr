@@ -39,6 +39,24 @@ inline uint16_t blend565(uint16_t fg, uint16_t bg, uint32_t a) {
   return static_cast<uint16_t>(m | (m >> 16));
 }
 
+/** fg over bg at 4-bit coverage a4 (0..15): (fg * a + bg * (15 - a)) / 15 per channel,
+ *  exactly. The blend PlaneGfx uses for anti-aliased text. */
+inline uint16_t blend565a4(uint16_t fg, uint16_t bg, uint32_t a4) {
+  if (a4 == 0) {
+    return bg;
+  }
+  if (a4 >= 15) {
+    return fg;
+  }
+  // v / 15 for v <= 945 (63 * 15), exact: 4370 / 65536 overshoots 1/15 by less than
+  // 1/15 / 4681, so the floor never moves. Avoids three real divides per pixel.
+  const uint32_t ia = 15u - a4;
+  const uint32_t r = ((((fg >> 11) & 0x1Fu) * a4 + ((bg >> 11) & 0x1Fu) * ia) * 4370u) >> 16;
+  const uint32_t g = ((((fg >> 5) & 0x3Fu) * a4 + ((bg >> 5) & 0x3Fu) * ia) * 4370u) >> 16;
+  const uint32_t b = (((fg & 0x1Fu) * a4 + (bg & 0x1Fu) * ia) * 4370u) >> 16;
+  return static_cast<uint16_t>((r << 11) | (g << 5) | b);
+}
+
 /** Filled disc; lights the same pixels as Arduino_GFX fillCircle(cx, cy, r). */
 void fillCircle(const Target& t, int cx, int cy, int r, uint16_t color);
 

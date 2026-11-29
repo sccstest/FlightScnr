@@ -14,6 +14,7 @@
 #include "hardware/buzzer.h"
 #endif
 #include "hardware/panel.h"
+#include "hardware/row_clip.h"
 #include "ui/display_prefs.h"
 #include "services/adsb_client.h"
 #include "services/aircraft_alert.h"
@@ -97,6 +98,9 @@ float s_display_sweep_deg = 0.0f;
 unsigned long s_last_sweep_paint_ms = 0;
 bool s_display_sweep_init = false;
 
+/** Rects one plane's drawing is diffed by (see planeDirtyRects()). */
+constexpr int kMaxPlaneRects = 2;
+
 struct CachedAircraftMarker {
   services::adsb::Aircraft plane{};
   int x = 0;
@@ -112,6 +116,10 @@ struct CachedAircraftMarker {
   uint8_t look = 0;        ///< bit0 highlighted, bit1 notable, bit2 emergency
   uint32_t text_hash = 0;  ///< both tag lines
   float disp_track = 0.0f;  ///< icon heading as drawn (eases between polls on the 4C)
+  /** What the plane covered as drawn (planeDirtyRects()): when it changes, these are
+   *  repainted, and the new marker's too. */
+  IntRect rects[kMaxPlaneRects];
+  uint8_t rect_count = 0;
 };
 
 static_assert(services::adsb::kMaxAircraft <= label_layout::kMaxTargets,
@@ -125,6 +133,47 @@ size_t s_prev_aircraft_marker_count = 0;
 FS_BIG_STATIC(MarkerArray, s_current_aircraft_markers)
 #define s_current_aircraft_markers FS_BIG_STATIC_REF(s_current_aircraft_markers)
 bool s_marker_prev_used[services::adsb::kMaxAircraft] = {};
+
+#if defined(FLIGHTSCNR_SIM)
+// --- Simulator self-checks -----------------------------------------------------------
+// FLIGHTSCNR_SIM_SELFCHECK=1 (slow, sim only): every region rebuild is compared with a
+// full one; in full rebuilds every item is checked to leave the pixels outside its
+// rect alone (the bounds contract) and every cached tag against drawing it from
+// scratch. A [selfcheck] summary every 10 s, and a line for each failure.
+bool simSelfCheck() {
+  static const bool on = getenv("FLIGHTSCNR_SIM_SELFCHECK") != nullptr;
+  return on;
+}
+struct SelfCheckStats {
+  uint32_t regions = 0;
+  uint32_t region_bad = 0;
+  uint32_t region_skipped = 0;  ///< alert pulse / ring blink flipped during the check
+  uint32_t items = 0;
+  uint32_t item_bad = 0;
+  uint32_t tags = 0;
+  uint32_t tag_bad = 0;
+};
+SelfCheckStats s_selfcheck;
+
+void selfCheckReport() {
+  static unsigned long s_last_ms = 0;
+  const unsigned long now = millis();
+  if (now - s_last_ms < 10000UL) {
+    return;
+  }
+  s_last_ms = now;
+  Serial.printf("[selfcheck] regions=%u bad=%u skipped=%u | items=%u outside_bounds=%u | "
+                "tags=%u bad=%u\n",
+                static_cast<unsigned>(s_selfcheck.regions),
+                static_cast<unsigned>(s_selfcheck.region_bad),
+                static_cast<unsigned>(s_selfcheck.region_skipped),
+                static_cast<unsigned>(s_selfcheck.items),
+                static_cast<unsigned>(s_selfcheck.item_bad),
+                static_cast<unsigned>(s_selfcheck.tags),
+                static_cast<unsigned>(s_selfcheck.tag_bad));
+  s_selfcheck = SelfCheckStats{};
+}
+#endif
 
 class DrawScope {
  public:
@@ -415,6 +464,11 @@ struct PlaneView {
   uint16_t base_color = 0;
   label_layout::Box tag_box{};  ///< empty when no tag is drawn
   TagText text;
+  int16_t line_h = 0;  ///< tag line height (tag font)
+  /** What the symbol (or rim icon) and the tag cover as drawn, relative to (x, y) and
+   *  to the tag box corner; see "Plane parts and their bounds". 4C only. */
+  aircraft_icon::Extent sym_ext{};
+  aircraft_icon::Extent tag_ext{};
 };
 
 using ViewArray = PlaneView[services::adsb::kMaxAircraft];
@@ -487,95 +541,142 @@ bool tagSitsOnLightBackground(const label_layout::Box& box) {
 }
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
-// --- Tag halo -----------------------------------------------------------------------
+// --- Tag halo and cached tag rendering ------------------------------------------------
 // A soft glow of the map's paper colour behind tag text (white on light maps, black
 // on dark ones), like the labels on Google Maps: the text lifts off roads, water and
 // grid lines under it without a boxy backing. The halo is the text coverage grown by
-// a pixel and blurred, cached per tag text and layout (position independent), and
-// stays kTagHaloPad px around the tag box, inside tagBounds()' sc(6) padding.
+// a pixel and blurred, and stays within kTagHaloPad px around the tag box.
+//
+// Each tag's finished rendering is cached: the halo's alphas, then the text's 4-bit
+// coverage in the order drawString() blends it, both as runs. The key is what those
+// pixels depend on (text, tier, side, box size, line height, font); position and ink
+// are applied when it is drawn. A gliding tag is so redrawn at its new spot over
+// whatever map is under it, pixel for pixel what drawing it from scratch gives,
+// without rasterizing glyphs or blurring the halo again.
 
 constexpr int kTagHaloPad = 4;
-static_assert(kTagHaloPad <= ui::sc(6), "halo must stay inside tagBounds()");
 constexpr uint32_t kTagHaloOpacityLight = 215;
 constexpr uint32_t kTagHaloOpacityDark = 170;
 
-struct TagHalo {
+/** One horizontal run of a cached tag, in its own pixels (origin: the tag box corner
+ *  minus kTagHaloPad on both axes). Its alphas follow all the runs, in run order. */
+struct TagRun {
+  int16_t y;
+  int16_t x0;
+  uint16_t len;
+  uint8_t line;  ///< text runs: 0 = first line's ink, 1 = second line's
+  uint8_t pad;
+};
+
+struct TagRender {
   bool used = false;
-  uint32_t key = 0;
   uint32_t stamp = 0;
-  int16_t w = 0;
-  int16_t h = 0;
-  uint8_t* px = nullptr;  ///< PSRAM, w * h alphas
+  // Key.
+  TagText text;
+  uint8_t tier = 0;
+  bool on_right = false;
+  bool tabular = false;
+  int16_t box_w = 0;
+  int16_t box_h = 0;
+  int16_t line_h = 0;
+  const AaFont* font = nullptr;
+  // Pixels: halo runs, then text runs, then the halo alphas (8-bit) and the text's
+  // 4-bit coverage, one byte each, in one PSRAM block.
+  uint16_t halo_runs = 0;
+  uint16_t text_runs = 0;
+  uint8_t* mem = nullptr;
   size_t cap = 0;
 };
-constexpr size_t kTagHaloCacheSize = 48;
-TagHalo s_tag_halos[kTagHaloCacheSize];
-uint32_t s_tag_halo_clock = 0;
-uint8_t* s_tag_halo_tmp = nullptr;
-size_t s_tag_halo_tmp_cap = 0;
+/** More than the most tags on screen at once (one per aircraft), so a busy sky never
+ *  evicts a tag it is still drawing. Entries ~100 B (PSRAM) plus ~5-10 KB of pixels. */
+constexpr size_t kTagRenderCacheSize = services::adsb::kMaxAircraft + 8;
+using TagRenderArray = TagRender[kTagRenderCacheSize];
+FS_BIG_STATIC(TagRenderArray, s_tag_renders)
+#define s_tag_renders FS_BIG_STATIC_REF(s_tag_renders)
+uint32_t s_tag_render_clock = 0;
+/** [perf] counters: tags drawn from the cache, and cache builds (with their cost). */
+uint32_t s_tag_hits = 0;
+uint32_t s_tag_builds = 0;
+uint32_t s_tag_build_us = 0;
 
-uint32_t tagHaloKey(const PlaneView& v, int line_h) {
-  uint32_t h = tagTextHash(v.text);
-  const uint32_t parts[] = {static_cast<uint32_t>(v.tag_tier), v.tag_on_right ? 1u : 0u,
-                            static_cast<uint32_t>(v.tag_box.w), static_cast<uint32_t>(v.tag_box.h),
-                            static_cast<uint32_t>(line_h),
-                            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(s_tag_style.font))};
-  for (uint32_t p : parts) {
-    h = (h ^ p) * 16777619u;
+/** Grow-only PSRAM scratch for building one tag. */
+struct TagScratch {
+  uint8_t* data = nullptr;
+  size_t cap = 0;
+  bool reserve(size_t n) {
+    if (n <= cap) {
+      return true;
+    }
+    void* mem = heap_caps_realloc(data, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (mem == nullptr) {
+      return false;
+    }
+    data = static_cast<uint8_t*>(mem);
+    cap = n;
+    return true;
   }
-  return h;
+};
+TagScratch s_tag_grid;  ///< halo: two w x h planes
+TagScratch s_tag_text;  ///< text pixels as drawString() would blend them
+
+struct TagTextPixel {
+  int16_t x;
+  int16_t y;
+  uint8_t a4;
+  uint8_t line;
+};
+
+struct TagTextCollect {
+  uint8_t line = 0;
+  size_t n = 0;
+  bool overflow = false;
+};
+
+void collectTagTextPixel(void* ctx, int x, int y, uint8_t a4) {
+  TagTextCollect* c = static_cast<TagTextCollect*>(ctx);
+  const size_t need = (c->n + 1) * sizeof(TagTextPixel);
+  if (c->overflow ||
+      (need > s_tag_text.cap && !s_tag_text.reserve(std::max<size_t>(2 * need, 8192)))) {
+    c->overflow = true;
+    return;
+  }
+  reinterpret_cast<TagTextPixel*>(s_tag_text.data)[c->n++] =
+      TagTextPixel{static_cast<int16_t>(x), static_cast<int16_t>(y), a4, c->line};
 }
 
-/** Halo alphas for this tag, built on a miss; null when out of memory. */
-const TagHalo* tagHaloFor(const PlaneView& v, int anchor_x, int line_h) {
-  const uint32_t key = tagHaloKey(v, line_h);
+bool tagRenderMatches(const TagRender& e, const PlaneView& v) {
+  return e.used && e.tier == v.tag_tier && e.on_right == v.tag_on_right &&
+         e.box_w == v.tag_box.w && e.box_h == v.tag_box.h && e.line_h == v.line_h &&
+         e.font == s_tag_style.font && e.tabular == s_tag_style.tabular &&
+         strcmp(e.text.line1, v.text.line1) == 0 && strcmp(e.text.line2, v.text.line2) == 0;
+}
+
+/** The halo's alphas for this view's tag, (box + 2 * kTagHaloPad) square, in
+ *  s_tag_grid; s_draw has the tag style applied. Null when out of memory. */
+const uint8_t* buildTagHaloGrid(const PlaneView& v) {
   const int w = v.tag_box.w + 2 * kTagHaloPad;
   const int h = v.tag_box.h + 2 * kTagHaloPad;
-  if (w <= 0 || h <= 0) {
+  if (w <= 0 || h <= 0 || w > 4096 || h > 4096) {
     return nullptr;
-  }
-  ++s_tag_halo_clock;
-  TagHalo* victim = &s_tag_halos[0];
-  for (TagHalo& e : s_tag_halos) {
-    if (e.used && e.key == key && e.w == w && e.h == h) {
-      e.stamp = s_tag_halo_clock;
-      return &e;
-    }
-    if (!e.used) {
-      if (victim->used) {
-        victim = &e;
-      }
-    } else if (victim->used && e.stamp < victim->stamp) {
-      victim = &e;
-    }
   }
   const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
-  if (n > victim->cap) {
-    heap_caps_free(victim->px);
-    victim->px = static_cast<uint8_t*>(heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    victim->cap = victim->px != nullptr ? n : 0;
-    victim->used = false;
-  }
-  if (n > s_tag_halo_tmp_cap) {
-    heap_caps_free(s_tag_halo_tmp);
-    s_tag_halo_tmp =
-        static_cast<uint8_t*>(heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    s_tag_halo_tmp_cap = s_tag_halo_tmp != nullptr ? n : 0;
-  }
-  if (victim->px == nullptr || s_tag_halo_tmp == nullptr) {
+  if (!s_tag_grid.reserve(2 * n)) {
     return nullptr;
   }
-  uint8_t* a = victim->px;
-  uint8_t* b = s_tag_halo_tmp;
+  uint8_t* a = s_tag_grid.data;
+  uint8_t* b = s_tag_grid.data + n;
   memset(a, 0, n);
-  // Same lines, datum and anchor as drawTagForView(), in halo-local pixels.
-  const int ax = anchor_x - v.tag_box.x + kTagHaloPad;
+  // Same lines, datum and anchor as drawing the tag, in tag-render pixels.
+  const TextDatum datum = v.tag_on_right ? TextDatum::TopLeft : TextDatum::TopRight;
+  s_draw->setTextDatum(datum);
+  const int ax = (v.tag_on_right ? 0 : v.tag_box.w) + kTagHaloPad;
   const TagText& text = v.text;
+  const bool line2 = v.tag_tier == label_layout::kTierFull && text.line2[0] != '\0';
   if (text.line1[0] != '\0') {
     s_draw->stringCoverage(text.line1, ax, kTagHaloPad, a, w, h);
   }
-  if (v.tag_tier == label_layout::kTierFull && text.line2[0] != '\0') {
-    s_draw->stringCoverage(text.line2, ax, kTagHaloPad + line_h, a, w, h);
+  if (line2) {
+    s_draw->stringCoverage(text.line2, ax, kTagHaloPad + v.line_h, a, w, h);
   }
   // Grow by one pixel (3x3 max), then blur twice: a solid rim right at the glyphs
   // that fades out over ~3 px.
@@ -599,72 +700,300 @@ const TagHalo* tagHaloFor(const PlaneView& v, int anchor_x, int line_h) {
   for (size_t i = 0; i < n; ++i) {
     a[i] = static_cast<uint8_t>(std::min<uint32_t>(255, (b[i] * 13u) >> 3));
   }
+  return a;
+}
+
+/** Build `e` for this view's tag; s_draw has the tag style applied. False when out of
+ *  memory (or a size beyond what a run can hold). */
+bool buildTagRender(TagRender* e, const PlaneView& v) {
+  const uint8_t* a = buildTagHaloGrid(v);
+  if (a == nullptr) {
+    return false;
+  }
+  const int w = v.tag_box.w + 2 * kTagHaloPad;
+  const int h = v.tag_box.h + 2 * kTagHaloPad;
+  const TextDatum datum = v.tag_on_right ? TextDatum::TopLeft : TextDatum::TopRight;
+  const int ax = (v.tag_on_right ? 0 : v.tag_box.w) + kTagHaloPad;
+  const TagText& text = v.text;
+  const bool line2 = v.tag_tier == label_layout::kTierFull && text.line2[0] != '\0';
+
+  // The text, pixel by pixel in drawString()'s order.
+  TagTextCollect collect;
+  if (text.line1[0] != '\0') {
+    collect.line = 0;
+    s_draw->forEachStringPixel(text.line1, ax, kTagHaloPad, datum, collectTagTextPixel,
+                               &collect);
+  }
+  if (line2) {
+    collect.line = 1;
+    s_draw->forEachStringPixel(text.line2, ax, kTagHaloPad + v.line_h, datum,
+                               collectTagTextPixel, &collect);
+  }
+  if (collect.overflow) {
+    return false;
+  }
+  const TagTextPixel* tp = reinterpret_cast<const TagTextPixel*>(s_tag_text.data);
+
+  // Count the runs, then write them and their alphas into one block.
+  size_t halo_runs = 0;
+  size_t halo_px = 0;
+  for (int y = 0; y < h; ++y) {
+    const uint8_t* row = a + static_cast<size_t>(y) * w;
+    for (int x = 0; x < w; ++x) {
+      if (row[x] != 0) {
+        halo_runs += (x == 0 || row[x - 1] == 0) ? 1 : 0;
+        ++halo_px;
+      }
+    }
+  }
+  auto continues = [&](size_t i) {
+    return i > 0 && tp[i].y == tp[i - 1].y && tp[i].x == tp[i - 1].x + 1 &&
+           tp[i].line == tp[i - 1].line;
+  };
+  size_t text_runs = 0;
+  for (size_t i = 0; i < collect.n; ++i) {
+    text_runs += continues(i) ? 0 : 1;
+  }
+  if (halo_runs > 0xFFFF || text_runs > 0xFFFF) {
+    return false;
+  }
+  const size_t bytes = (halo_runs + text_runs) * sizeof(TagRun) + halo_px + collect.n;
+  if (bytes > e->cap) {
+    heap_caps_free(e->mem);
+    e->mem = static_cast<uint8_t*>(
+        heap_caps_malloc(bytes == 0 ? 1 : bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    e->cap = e->mem != nullptr ? bytes : 0;
+    if (e->mem == nullptr) {
+      return false;
+    }
+  }
+  TagRun* runs = reinterpret_cast<TagRun*>(e->mem);
+  uint8_t* alpha = e->mem + (halo_runs + text_runs) * sizeof(TagRun);
+  size_t r = 0;
+  for (int y = 0; y < h; ++y) {
+    const uint8_t* row = a + static_cast<size_t>(y) * w;
+    for (int x = 0; x < w; ++x) {
+      if (row[x] == 0) {
+        continue;
+      }
+      if (x == 0 || row[x - 1] == 0) {
+        runs[r++] = TagRun{static_cast<int16_t>(y), static_cast<int16_t>(x), 0, 0, 0};
+      }
+      ++runs[r - 1].len;
+      *alpha++ = row[x];
+    }
+  }
+  for (size_t i = 0; i < collect.n; ++i) {
+    if (!continues(i)) {
+      runs[r++] = TagRun{tp[i].y, tp[i].x, 0, tp[i].line, 0};
+    }
+    ++runs[r - 1].len;
+    *alpha++ = tp[i].a4;
+  }
+  e->text = v.text;
+  e->tier = v.tag_tier;
+  e->on_right = v.tag_on_right;
+  e->tabular = s_tag_style.tabular;
+  e->box_w = v.tag_box.w;
+  e->box_h = v.tag_box.h;
+  e->line_h = static_cast<int16_t>(v.line_h);
+  e->font = s_tag_style.font;
+  e->halo_runs = static_cast<uint16_t>(halo_runs);
+  e->text_runs = static_cast<uint16_t>(text_runs);
+  return true;
+}
+
+/** This view's cached tag, built on a miss (evicting the least recently used); null
+ *  when it cannot be built. */
+const TagRender* tagRenderFor(const PlaneView& v) {
+  ++s_tag_render_clock;
+  TagRender* victim = &s_tag_renders[0];
+  for (TagRender& e : s_tag_renders) {
+    if (tagRenderMatches(e, v)) {
+      e.stamp = s_tag_render_clock;
+      ++s_tag_hits;
+      return &e;
+    }
+    if (!e.used) {
+      if (victim->used) {
+        victim = &e;
+      }
+    } else if (victim->used && e.stamp < victim->stamp) {
+      victim = &e;
+    }
+  }
+  const uint32_t t0 = micros();
+  applyTagStyle();
+  victim->used = false;
+  // Line spacing as drawn must match the layout's (both come from the tag font).
+  if (s_draw->fontHeight() != v.line_h || !buildTagRender(victim, v)) {
+    return nullptr;
+  }
   victim->used = true;
-  victim->key = key;
-  victim->stamp = s_tag_halo_clock;
-  victim->w = static_cast<int16_t>(w);
-  victim->h = static_cast<int16_t>(h);
+  victim->stamp = s_tag_render_clock;
+  ++s_tag_builds;
+  s_tag_build_us += micros() - t0;
   return victim;
 }
 
-void drawTagHalo(const PlaneView& v, int anchor_x, int line_h, bool light_bg) {
+/** Blend a cached tag into s_draw's framebuffer with its top-left run origin at
+ *  (ox, oy): the halo, then the text, clipped to the framebuffer as drawString() is. */
+void drawTagRender(const TagRender& e, int ox, int oy, uint16_t halo_color,
+                   uint32_t halo_opacity, uint16_t ink1, uint16_t ink2,
+                   const hardware::RowClip* clip) {
   uint16_t* fb = s_draw->framebuffer();
-  if (fb == nullptr) {
-    return;
-  }
-  const TagHalo* halo = tagHaloFor(v, anchor_x, line_h);
-  if (halo == nullptr) {
-    return;
-  }
-  const uint16_t color = light_bg ? 0xFFFF : 0x0000;
-  const uint32_t opacity = light_bg ? kTagHaloOpacityLight : kTagHaloOpacityDark;
   const int fb_w = s_draw->framebufferWidth();
   const int fb_h = s_draw->framebufferHeight();
-  const int ox = v.tag_box.x - kTagHaloPad;
-  const int oy = v.tag_box.y - kTagHaloPad;
-  const int y0 = std::max(0, -oy);
-  const int y1 = std::min<int>(halo->h, fb_h - oy);
-  const int x0 = std::max(0, -ox);
-  const int x1 = std::min<int>(halo->w, fb_w - ox);
-  for (int y = y0; y < y1; ++y) {
-    const uint8_t* src = halo->px + static_cast<size_t>(y) * halo->w;
-    uint16_t* dst = fb + static_cast<size_t>(oy + y) * fb_w + ox;
-    for (int x = x0; x < x1; ++x) {
-      if (src[x] != 0) {
-        dst[x] = hardware::aa::blend565(color, dst[x], (src[x] * opacity) >> 8);
-      }
+  const TagRun* runs = reinterpret_cast<const TagRun*>(e.mem);
+  const uint8_t* alpha = e.mem + (e.halo_runs + e.text_runs) * sizeof(TagRun);
+  const size_t total = static_cast<size_t>(e.halo_runs) + e.text_runs;
+  hardware::ClipCursor cursor(clip);
+  for (size_t i = 0; i < total; ++i) {
+    const TagRun& r = runs[i];
+    const uint8_t* ra = alpha;
+    alpha += r.len;
+    const int y = oy + r.y;
+    if (y < 0 || y >= fb_h) {
+      continue;
+    }
+    const int x_first = ox + r.x0;
+    uint16_t* row = fb + static_cast<size_t>(y) * static_cast<size_t>(fb_w);
+    const int x0 = std::max(0, x_first);
+    const int x1 = std::min(fb_w, x_first + static_cast<int>(r.len));
+    if (i < e.halo_runs) {
+      cursor.run(y, x0, x1, [&](int a, int b) {
+        for (int x = a; x < b; ++x) {
+          row[x] =
+              hardware::aa::blend565(halo_color, row[x], (ra[x - x_first] * halo_opacity) >> 8);
+        }
+      });
+    } else {
+      const uint16_t ink = r.line == 0 ? ink1 : ink2;
+      cursor.run(y, x0, x1, [&](int a, int b) {
+        for (int x = a; x < b; ++x) {
+          row[x] = hardware::aa::blend565a4(ink, row[x], ra[x - x_first]);
+        }
+      });
     }
   }
 }
 #endif
 
-void drawTagForView(const PlaneView& v) {
+/** The tag text, straight onto s_draw (no cache, no halo). */
+void drawTagTextUncached(const PlaneView& v, uint16_t ink1, uint16_t ink2) {
   applyTagStyle();
-
   const int line_h = s_draw->fontHeight();
   // Text stays flush against the edge facing the symbol, so the ragged edge is
   // the one pointing away from the traffic it belongs to.
   const int anchor_x = v.tag_on_right ? v.tag_box.x : v.tag_box.x + v.tag_box.w;
   s_draw->setTextDatum(v.tag_on_right ? TextDatum::TopLeft : TextDatum::TopRight);
-  int ly = v.tag_box.y;
-  // Ink follows the map under the tag. A single color (no background) keeps
-  // the glyph transparent so the basemap shows through instead of a solid chip.
-  const bool light_bg = tagSitsOnLightBackground(v.tag_box);
-  const TagInk ink = tagInkForBackground(light_bg);
-#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
-  drawTagHalo(v, anchor_x, line_h, light_bg);
-#endif
-
   const TagText& text = v.text;
   if (text.line1[0] != '\0') {
-    s_draw->setTextColor(ink.label);
-    s_draw->drawString(text.line1, anchor_x, ly);
+    s_draw->setTextColor(ink1);
+    s_draw->drawString(text.line1, anchor_x, v.tag_box.y);
   }
   if (v.tag_tier != label_layout::kTierFull || text.line2[0] == '\0') {
     return;
   }
-  ly += line_h;
+  s_draw->setTextColor(ink2);
+  s_draw->drawString(text.line2, anchor_x, v.tag_box.y + line_h);
+}
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C) && defined(FLIGHTSCNR_SIM)
+/** Self-check reference: the tag as it was drawn before the cache (halo blended from
+ *  its grid, then drawString()). */
+void drawTagReference(const PlaneView& v, uint16_t halo_color, uint32_t opacity, uint16_t ink1,
+                      uint16_t ink2) {
+  applyTagStyle();
+  s_draw->setTextDatum(v.tag_on_right ? TextDatum::TopLeft : TextDatum::TopRight);
+  const uint8_t* halo = buildTagHaloGrid(v);
+  if (halo != nullptr) {
+    uint16_t* fb = s_draw->framebuffer();
+    const int fb_w = s_draw->framebufferWidth();
+    const int fb_h = s_draw->framebufferHeight();
+    const int hw = v.tag_box.w + 2 * kTagHaloPad;
+    const int hh = v.tag_box.h + 2 * kTagHaloPad;
+    const int ox = v.tag_box.x - kTagHaloPad;
+    const int oy = v.tag_box.y - kTagHaloPad;
+    for (int y = std::max(0, -oy); y < std::min(hh, fb_h - oy); ++y) {
+      const uint8_t* src = halo + static_cast<size_t>(y) * hw;
+      uint16_t* dst = fb + static_cast<size_t>(oy + y) * fb_w + ox;
+      for (int x = std::max(0, -ox); x < std::min(hw, fb_w - ox); ++x) {
+        if (src[x] != 0) {
+          dst[x] = hardware::aa::blend565(halo_color, dst[x], (src[x] * opacity) >> 8);
+        }
+      }
+    }
+  }
+  drawTagTextUncached(v, ink1, ink2);
+}
+
+IntRect tagBounds(const PlaneView& v);
+
+/** Self-check: draw the cached tag, and count the pixels that differ from drawing it
+ *  from scratch (drawTagReference()) over the same background. */
+void selfCheckCachedTag(const PlaneView& v, uint16_t halo_color, uint32_t opacity,
+                        uint16_t ink1, uint16_t ink2) {
+  const int fb_w = s_draw->framebufferWidth();
+  const int fb_h = s_draw->framebufferHeight();
+  const IntRect b = tagBounds(v);
+  const int x0 = std::max(0, b.x - 16);
+  const int y0 = std::max(0, b.y - 16);
+  const int x1 = std::min(fb_w, b.x + b.w + 16);
+  const int y1 = std::min(fb_h, b.y + b.h + 16);
+  const int aw = x1 - x0;
+  static uint16_t* saved = nullptr;
+  static uint16_t* ref = nullptr;
+  static size_t cap = 0;
+  const size_t n = aw > 0 && y1 > y0 ? static_cast<size_t>(aw) * (y1 - y0) : 0;
+  if (n > cap) {
+    free(saved);
+    free(ref);
+    saved = static_cast<uint16_t*>(malloc(n * sizeof(uint16_t)));
+    ref = static_cast<uint16_t*>(malloc(n * sizeof(uint16_t)));
+    cap = n;
+  }
+  uint16_t* fb = s_draw->framebuffer();
+  auto copy = [&](uint16_t* to, bool out) {
+    for (int y = y0; y < y1; ++y) {
+      uint16_t* area = to + static_cast<size_t>(y - y0) * aw;
+      uint16_t* screen = fb + static_cast<size_t>(y) * fb_w + x0;
+      memcpy(out ? area : screen, out ? screen : area, static_cast<size_t>(aw) * sizeof(uint16_t));
+    }
+  };
+  copy(saved, true);
+  drawTagReference(v, halo_color, opacity, ink1, ink2);
+  copy(ref, true);
+  copy(saved, false);
+  const TagRender* r = tagRenderFor(v);
+  if (r == nullptr) {
+    return;
+  }
+  drawTagRender(*r, v.tag_box.x - kTagHaloPad, v.tag_box.y - kTagHaloPad, halo_color, opacity,
+                ink1, ink2, nullptr);
+  int bad = 0;
+  for (int y = y0; y < y1; ++y) {
+    for (int x = x0; x < x1; ++x) {
+      const uint16_t want = ref[static_cast<size_t>(y - y0) * aw + (x - x0)];
+      bad += want != fb[static_cast<size_t>(y) * fb_w + x] ? 1 : 0;
+    }
+  }
+  ++s_selfcheck.tags;
+  if (bad != 0) {
+    ++s_selfcheck.tag_bad;
+    Serial.printf("[selfcheck] tag '%s' / '%s': %d px differ from drawing it\n", v.text.line1,
+                  v.text.line2, bad);
+  }
+}
+#endif
+
+/** Draw the tag; with a clip (region rebuilds) only what it lets through. False, having
+ *  drawn nothing, when it cannot clip (no cached rendering): draw it unclipped then. */
+bool drawTagForView(const PlaneView& v, const hardware::RowClip* clip = nullptr) {
+  // Ink follows the map under the tag. A single color (no background) keeps
+  // the glyph transparent so the basemap shows through instead of a solid chip.
+  const bool light_bg = tagSitsOnLightBackground(v.tag_box);
+  const TagInk ink = tagInkForBackground(light_bg);
   uint16_t type_ink = ink.type;
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
   if (v.notable) {
@@ -672,9 +1001,28 @@ void drawTagForView(const PlaneView& v) {
     // light maps.
     type_ink = light_bg ? tft.color565(190, 0, 60) : tft.color565(255, 255, 255);
   }
+  if (s_draw->framebuffer() != nullptr) {
+    const TagRender* r = tagRenderFor(v);
+    if (r != nullptr) {
+      const uint16_t halo_color = light_bg ? 0xFFFF : 0x0000;
+      const uint32_t opacity = light_bg ? kTagHaloOpacityLight : kTagHaloOpacityDark;
+#if defined(FLIGHTSCNR_SIM)
+      if (simSelfCheck() && clip == nullptr) {
+        selfCheckCachedTag(v, halo_color, opacity, ink.label, type_ink);  // draws it too
+        return true;
+      }
 #endif
-  s_draw->setTextColor(type_ink);
-  s_draw->drawString(text.line2, anchor_x, ly);
+      drawTagRender(*r, v.tag_box.x - kTagHaloPad, v.tag_box.y - kTagHaloPad, halo_color,
+                    opacity, ink.label, type_ink, clip);
+      return true;
+    }
+  }
+#endif
+  if (clip != nullptr) {
+    return false;
+  }
+  drawTagTextUncached(v, ink.label, type_ink);
+  return true;
 }
 
 /** Per aircraft-list index, filled by fillAircraftLabelKeys(). */
@@ -928,6 +1276,97 @@ bool mayGlide(const services::adsb::Aircraft& p) {
   return !((c[0] == 'C' || c[0] == 'c') && (c[1] == '1' || c[1] == '2') && c[2] == '\0');
 }
 
+// Precise repaint on the 4C: exact bounds per plane part, a dirty rect per part, and
+// partly covered parts drawn clipped (see "Plane parts and their bounds"). The S3
+// boards keep their conservative boxes and save / restore clipping.
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+constexpr bool kPreciseRepaint = true;
+#else
+constexpr bool kPreciseRepaint = false;
+#endif
+
+int symbolBoundHalfPx();
+
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+/** drawMilitaryBrackets() geometry: corners at +-half from the center, strokes of half
+ *  width hw and length leg. */
+struct BracketGeom {
+  float hw;
+  int half;
+  int leg;
+};
+
+BracketGeom militaryBracketGeom() {
+  const float hw = ui::scf(1.1f);
+  const int stroke = static_cast<int>(ceilf(hw)) + 1;
+  return BracketGeom{hw, std::min(aircraftSymbolHalfPx() + ui::sc(3), symbolBoundHalfPx() - stroke),
+                     ui::sc(8)};
+}
+#endif
+
+aircraft_icon::Extent unionExtent(const aircraft_icon::Extent& a, const aircraft_icon::Extent& b) {
+  return aircraft_icon::Extent{std::min(a.x0, b.x0), std::min(a.y0, b.y0), std::max(a.x1, b.x1),
+                               std::max(a.y1, b.y1)};
+}
+
+/** v.sym_ext for the symbol as drawn now: the rim icon, or the full icon plus (4C) the
+ *  military brackets. Runs when the view is built and whenever its icon turns. */
+void setSymbolExtent(PlaneView& v, const services::adsb::Aircraft& p) {
+  if (!kPreciseRepaint) {
+    return;
+  }
+  if (v.beyond) {
+    v.sym_ext = aircraft_symbol::compactExtent(v.disp_track, &p);
+    return;
+  }
+  v.sym_ext = aircraft_symbol::fullExtent(v.disp_track, &p);
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  if (v.military) {
+    // Strokes reach hw (plus a smoothed edge pixel) past the corners.
+    const BracketGeom g = militaryBracketGeom();
+    const int16_t r = static_cast<int16_t>(g.half + static_cast<int>(ceilf(g.hw)) + 2);
+    v.sym_ext = unionExtent(v.sym_ext, aircraft_icon::Extent{static_cast<int16_t>(-r),
+                                                             static_cast<int16_t>(-r),
+                                                             static_cast<int16_t>(r + 1),
+                                                             static_cast<int16_t>(r + 1)});
+  }
+#endif
+}
+
+/** v.tag_ext for its placed tag: the halo's grid (4C) and every glyph cell of the
+ *  lines drawn, measured with the tag font as drawTagForView() places them. */
+void setTagExtent(PlaneView& v) {
+  v.tag_ext = aircraft_icon::Extent{};
+  if (!kPreciseRepaint || v.tag_box.empty()) {
+    return;
+  }
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  const int pad = kTagHaloPad;
+#else
+  const int pad = 0;
+#endif
+  aircraft_icon::Extent e{static_cast<int16_t>(-pad), static_cast<int16_t>(-pad),
+                          static_cast<int16_t>(v.tag_box.w + pad),
+                          static_cast<int16_t>(v.tag_box.h + pad)};
+  displayFontApply(tft, s_tag_style);
+  const TextDatum datum = v.tag_on_right ? TextDatum::TopLeft : TextDatum::TopRight;
+  const int ax = v.tag_on_right ? 0 : v.tag_box.w;
+  auto add = [&](const char* text, int y) {
+    aircraft_icon::Extent ink{};
+    if (tft.stringInkBounds(text, static_cast<int16_t>(ax), static_cast<int16_t>(y), datum,
+                            &ink.x0, &ink.y0, &ink.x1, &ink.y1)) {
+      e = unionExtent(e, ink);
+    }
+  };
+  if (v.text.line1[0] != '\0') {
+    add(v.text.line1, 0);
+  }
+  if (v.tag_tier == label_layout::kTierFull && v.text.line2[0] != '\0') {
+    add(v.text.line2, v.line_h);
+  }
+  v.tag_ext = e;
+}
+
 /**
  * Rebuild the per-plane views and place every visible tag as a set. Runs once per
  * ADS-B poll and on full rebuilds; region rebuilds (alert pulse, banner, toast)
@@ -1018,6 +1457,7 @@ void refreshPlaneViews() {
     }
 #endif
     v.notable = notable_tag != nullptr;
+    setSymbolExtent(v, p);
     if (inside) {
       v.text = tagText(p, notable_tag);
       s_sym_order[s_sym_order_count++] = static_cast<uint8_t>(s_view_count);
@@ -1043,6 +1483,7 @@ void refreshPlaneViews() {
     const int w2 = v.text.line2[0] != '\0' ? tft.textWidth(v.text.line2) : 0;
     v.full_w = static_cast<int16_t>(std::max(w1, w2));
     v.short_w = static_cast<int16_t>(w1);
+    v.line_h = static_cast<int16_t>(line_h);
     v.lines = static_cast<uint8_t>((w1 > 0 ? 1 : 0) + (w2 > 0 ? 1 : 0));
   }
 
@@ -1082,6 +1523,7 @@ void refreshPlaneViews() {
       v.tag_box = placement->box;
       v.tag_tier = placement->tier;
       v.tag_on_right = placement->on_right;
+      setTagExtent(v);
     }
   }
 
@@ -1105,6 +1547,7 @@ bool animatePlaneViews(uint32_t now_ms) {
   const float px_per_km =
       static_cast<float>(radar::kGridOuterRadius) / radar::scaleActive().label_km;
   const int rim_r = rimRadiusPx();
+  const services::adsb::Aircraft* planes = services::adsb::aircraftList();
   bool changed = false;
   for (size_t i = 0; i < s_view_count; ++i) {
     PlaneView& v = s_views[i];
@@ -1127,6 +1570,9 @@ bool animatePlaneViews(uint32_t now_ms) {
     const float track = viewTrackDeg(pose.track_deg);
     if (track != v.disp_track) {
       v.disp_track = track;
+      if (planes != nullptr) {
+        setSymbolExtent(v, planes[v.index]);
+      }
       changed = true;
     }
   }
@@ -1681,6 +2127,9 @@ bool ensureSaveBuf(size_t pixels) {
 /** Non-null while a region rebuild draws: items outside it are skipped or clipped. */
 const RegionList* s_paint_region = nullptr;
 bool s_paint_failed = false;
+/** [perf]: items a region rebuild drew clipped / with save and restore. */
+uint32_t s_clipped_items = 0;
+uint32_t s_saved_items = 0;
 
 bool saveContentRect(const IntRect& b) {
   if (!ensureSaveBuf(static_cast<size_t>(b.w) * static_cast<size_t>(b.h))) {
@@ -1740,11 +2189,61 @@ void restoreContentOutside(const IntRect& b, const RegionList& region) {
   }
 }
 
+#if defined(FLIGHTSCNR_SIM)
+/** Self-check: draw an item and count the pixels it changed outside its bounds. */
+template <typename DrawFn>
+void selfCheckItemBounds(const IntRect& bounds, DrawFn&& draw) {
+  const int fb_w = s_draw->framebufferWidth();
+  const int fb_h = s_draw->framebufferHeight();
+  const int m = 48;
+  const int x0 = std::max(0, bounds.x - m);
+  const int y0 = std::max(0, bounds.y - m);
+  const int x1 = std::min(fb_w, bounds.x + bounds.w + m);
+  const int y1 = std::min(fb_h, bounds.y + bounds.h + m);
+  const int aw = x1 - x0;
+  static uint16_t* before = nullptr;
+  static size_t before_cap = 0;
+  const size_t n = aw > 0 && y1 > y0 ? static_cast<size_t>(aw) * (y1 - y0) : 0;
+  if (n > before_cap) {
+    free(before);
+    before = static_cast<uint16_t*>(malloc(n * sizeof(uint16_t)));
+    before_cap = n;
+  }
+  const uint16_t* fb = s_draw->framebuffer();
+  for (int y = y0; y < y1; ++y) {
+    memcpy(before + static_cast<size_t>(y - y0) * aw, fb + static_cast<size_t>(y) * fb_w + x0,
+           static_cast<size_t>(aw) * sizeof(uint16_t));
+  }
+  draw();
+  int bad = 0;
+  for (int y = y0; y < y1; ++y) {
+    for (int x = x0; x < x1; ++x) {
+      const bool inside =
+          x >= bounds.x && x < bounds.x + bounds.w && y >= bounds.y && y < bounds.y + bounds.h;
+      const uint16_t was = before[static_cast<size_t>(y - y0) * aw + (x - x0)];
+      bad += !inside && was != fb[static_cast<size_t>(y) * fb_w + x] ? 1 : 0;
+    }
+  }
+  ++s_selfcheck.items;
+  if (bad != 0) {
+    ++s_selfcheck.item_bad;
+    Serial.printf("[selfcheck] item rect %d,%d %dx%d: %d px changed outside it\n", bounds.x,
+                  bounds.y, bounds.w, bounds.h, bad);
+  }
+}
+#endif
+
 /** Draw one item. Full rebuild: just draw. Region rebuild: skip it when it misses the
  *  region; otherwise draw it and undo whatever it painted outside the region. */
 template <typename DrawFn>
 void paintItem(const IntRect& bounds, DrawFn&& draw) {
   if (s_paint_region == nullptr) {
+#if defined(FLIGHTSCNR_SIM)
+    if (simSelfCheck() && s_draw->framebuffer() != nullptr) {
+      selfCheckItemBounds(bounds, draw);
+      return;
+    }
+#endif
     draw();
     return;
   }
@@ -1762,11 +2261,127 @@ void paintItem(const IntRect& bounds, DrawFn&& draw) {
     s_paint_failed = true;
     return;
   }
+  ++s_saved_items;
   draw();
   restoreContentOutside(b, *s_paint_region);
 }
 
-// --- Item bounds (conservative: every pixel the item can touch) --------------------
+// Row table behind the clip of the item being drawn (one item at a time).
+uint8_t* s_clip_counts = nullptr;
+int16_t* s_clip_spans = nullptr;
+size_t s_clip_rows_cap = 0;
+size_t s_clip_spans_cap = 0;
+
+/** The region's spans over item rect `b` (on screen), row by row, as a clip for
+ *  drawing just that part of the item. False when out of memory. */
+bool regionClipFor(const RegionList& region, const IntRect& b, hardware::RowClip* out) {
+  IntRect rects[kMaxRegionRects];
+  int n = 0;
+  for (int i = 0; i < region.count; ++i) {
+    if (rectsOverlap(region.rects[i], b)) {
+      rects[n++] = region.rects[i];
+    }
+  }
+  const size_t rows = static_cast<size_t>(b.h);
+  const size_t stride = static_cast<size_t>(2 * std::max(n, 1));
+  if (rows > s_clip_rows_cap) {
+    heap_caps_free(s_clip_counts);
+    s_clip_counts =
+        static_cast<uint8_t*>(heap_caps_malloc(rows, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    s_clip_rows_cap = s_clip_counts != nullptr ? rows : 0;
+  }
+  if (rows * stride > s_clip_spans_cap) {
+    heap_caps_free(s_clip_spans);
+    s_clip_spans = static_cast<int16_t*>(
+        heap_caps_malloc(rows * stride * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    s_clip_spans_cap = s_clip_spans != nullptr ? rows * stride : 0;
+  }
+  if (s_clip_counts == nullptr || s_clip_spans == nullptr) {
+    return false;
+  }
+  for (size_t r = 0; r < rows; ++r) {
+    const int y = b.y + static_cast<int>(r);
+    int16_t* sp = s_clip_spans + r * stride;
+    int count = 0;
+    for (int i = 0; i < n; ++i) {
+      const IntRect& rc = rects[i];
+      if (y < rc.y || y >= rc.y + rc.h) {
+        continue;
+      }
+      // Insert [x, x + w) sorted by start.
+      int k = count++;
+      while (k > 0 && sp[2 * (k - 1)] > rc.x) {
+        sp[2 * k] = sp[2 * (k - 1)];
+        sp[2 * k + 1] = sp[2 * (k - 1) + 1];
+        --k;
+      }
+      sp[2 * k] = static_cast<int16_t>(rc.x);
+      sp[2 * k + 1] = static_cast<int16_t>(rc.x + rc.w);
+    }
+    // Merge overlapping or touching spans.
+    int m = 0;
+    for (int i = 0; i < count; ++i) {
+      if (m > 0 && sp[2 * i] <= sp[2 * (m - 1) + 1]) {
+        sp[2 * (m - 1) + 1] = std::max(sp[2 * (m - 1) + 1], sp[2 * i + 1]);
+      } else {
+        sp[2 * m] = sp[2 * i];
+        sp[2 * m + 1] = sp[2 * i + 1];
+        ++m;
+      }
+    }
+    s_clip_counts[r] = static_cast<uint8_t>(m);
+  }
+  *out = hardware::RowClip(b.y, b.h, s_clip_counts, s_clip_spans, static_cast<int>(stride));
+  return true;
+}
+
+/** paintItem() for an item that can draw clipped (run-based: icons, cached tags):
+ *  draw(clip) paints only what the clip lets through and returns true, or returns
+ *  false having drawn nothing (then it is drawn unclipped, with save / restore). A
+ *  partly covered item costs only the part inside the region, and nothing is saved
+ *  or put back. */
+template <typename DrawFn>
+void paintClippedItem(const IntRect& bounds, DrawFn&& draw) {
+  if (kPreciseRepaint && s_paint_region != nullptr) {
+    const IntRect b = clampRectToScreen(bounds);
+    if (rectEmpty(b) || !regionTouches(*s_paint_region, b)) {
+      return;
+    }
+    bool inside = false;
+    for (int i = 0; i < s_paint_region->count && !inside; ++i) {
+      inside = rectContains(s_paint_region->rects[i], b);
+    }
+    hardware::RowClip clip(0, 0, nullptr, nullptr, 0);
+    if (!inside && regionClipFor(*s_paint_region, b, &clip)) {
+      if (draw(&clip)) {
+        ++s_clipped_items;
+        return;
+      }
+    }
+  }
+  paintItem(bounds, [&] { draw(nullptr); });
+}
+
+// --- Plane parts and their bounds ----------------------------------------------------
+// Bounds contract. A plane is drawn as separate parts, each by its own paint call
+// (paintClippedItem() / paintItem()) with its own rect from the functions below: the
+// symbol (icon, drop shadow, military brackets) or the rim icon, and the tag (halo and
+// text). Every pixel a part's draw code can change must lie inside its rect, for the
+// view as it is drawn: region rebuilds clip each part by its rect, and the glide and
+// poll diffs repaint a changed plane through its parts' old and new rects
+// (planeDirtyRects()), so a pixel drawn outside them stays behind on the panel as a
+// trail or ghost. On the 4C the rects are exact (icon extents from the icon cache, tag
+// ink from the font, cached in the view as sym_ext / tag_ext); elsewhere they are
+// conservative boxes. The simulator checks the contract with FLIGHTSCNR_SIM_SELFCHECK.
+//
+// A new per-plane extra (fade, trail, heading line, climb arrow on the tag) either
+// stays inside an existing part's rect (then widen that part's extent where it is
+// set: setSymbolExtent() / setTagExtent()), or becomes a part of its own: a rect
+// function here (cached in PlaneView when costly, and kept current where the view
+// moves, animatePlaneViews()), its own paint call in drawAircraftLayer() (clippable
+// when it draws runs into the buffer: see paintClippedItem()), a slot in
+// planeDirtyRects() (raise kMaxPlaneRects), and in markerLookChanged() whatever
+// changes its pixels without moving any rect.
 
 /** Half-side of a box that holds the full symbol at any heading. The icon is sc(28)
  *  square and rotates, so its corners reach ~sc(20); half + pad covers that. Some
@@ -1786,17 +2401,33 @@ int dotBoundRadiusPx() {
   return r;
 }
 
+IntRect extentRect(int x, int y, const aircraft_icon::Extent& e) {
+  return IntRect(x + e.x0, y + e.y0, e.x1 - e.x0, e.y1 - e.y0);
+}
+
+/** Full symbol on the grid. */
 IntRect symbolBounds(const PlaneView& v) {
+  if (kPreciseRepaint) {
+    return extentRect(v.x, v.y, v.sym_ext);
+  }
   const int half = symbolBoundHalfPx();
   return IntRect(v.x - half, v.y - half, 2 * half + 1, 2 * half + 1);
 }
 
+/** Rim icon of a plane beyond the range. */
 IntRect dotBounds(const PlaneView& v) {
+  if (kPreciseRepaint) {
+    return extentRect(v.x, v.y, v.sym_ext);
+  }
   const int r = dotBoundRadiusPx();
   return IntRect(v.x - r, v.y - r, 2 * r + 1, 2 * r + 1);
 }
 
+/** Tag (only for a placed tag). */
 IntRect tagBounds(const PlaneView& v) {
+  if (kPreciseRepaint) {
+    return extentRect(v.tag_box.x, v.tag_box.y, v.tag_ext);
+  }
   const int pad = ui::sc(6);
   return IntRect(v.tag_box.x - pad, v.tag_box.y - pad, v.tag_box.w + 2 * pad,
                  v.tag_box.h + 2 * pad);
@@ -1824,13 +2455,14 @@ uint16_t viewColor(const PlaneView& v, bool pulse_on) {
 /**
  * Military marker that does not depend on color: four corner brackets ("target box")
  * around the icon, in the icon's color. The owner is red-green colour blind, so the
- * red military icon alone could pass for an airliner. Stays inside symbolBounds().
+ * red military icon alone could pass for an airliner. Inside symbolBounds():
+ * setSymbolExtent() adds it.
  */
 void drawMilitaryBrackets(int cx, int cy, uint16_t color) {
-  const float hw = ui::scf(1.1f);
-  const int stroke = static_cast<int>(ceilf(hw)) + 1;
-  const int half = std::min(aircraftSymbolHalfPx() + ui::sc(3), symbolBoundHalfPx() - stroke);
-  const int leg = ui::sc(8);
+  const BracketGeom g = militaryBracketGeom();
+  const float hw = g.hw;
+  const int half = g.half;
+  const int leg = g.leg;
   for (int sx = -1; sx <= 1; sx += 2) {
     for (int sy = -1; sy <= 1; sy += 2) {
       const int x = cx + sx * half;
@@ -1855,23 +2487,30 @@ void drawAircraftLayer() {
 
   for (size_t d = 0; d < s_dot_order_count; ++d) {
     const PlaneView& v = s_views[s_dot_order[d]];
-    paintItem(dotBounds(v), [&] {
-      aircraft_symbol::drawCompact(*s_draw, v.x, v.y, v.disp_track, v.base_color,
-                                   &planes[v.index]);
+    paintClippedItem(dotBounds(v), [&](const hardware::RowClip* clip) {
+      return aircraft_symbol::drawCompact(*s_draw, v.x, v.y, v.disp_track, v.base_color,
+                                          &planes[v.index], clip);
     });
   }
 
   const bool pulse_on = services::alert::pulsePhase();
   for (size_t d = 0; d < s_sym_order_count; ++d) {
     const PlaneView& v = s_views[s_sym_order[d]];
-    paintItem(symbolBounds(v), [&] {
+    paintClippedItem(symbolBounds(v), [&](const hardware::RowClip* clip) {
+      if (clip != nullptr && v.military) {
+        return false;  // the brackets are strokes: they do not clip
+      }
       const uint16_t color = viewColor(v, pulse_on);
-      aircraft_symbol::draw(*s_draw, v.x, v.y, v.disp_track, color, &planes[v.index]);
+      if (!aircraft_symbol::draw(*s_draw, v.x, v.y, v.disp_track, color, &planes[v.index],
+                                 clip)) {
+        return false;
+      }
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
       if (v.military) {
         drawMilitaryBrackets(v.x, v.y, color);
       }
 #endif
+      return true;
     });
   }
   if (!ui::displayPrefsHideBlipDetails()) {
@@ -1882,7 +2521,8 @@ void drawAircraftLayer() {
       if (v.tag_box.empty()) {
         continue;
       }
-      paintItem(tagBounds(v), [&] { drawTagForView(v); });
+      paintClippedItem(tagBounds(v),
+                       [&](const hardware::RowClip* clip) { return drawTagForView(v, clip); });
     }
   }
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
@@ -2661,6 +3301,8 @@ PerfStat s_perf_blit;
 PerfStat s_perf_sweep;
 /** Glide frames that moved something: views, rebuild and blit together. */
 PerfStat s_perf_glide;
+/** Dirty pixels of those glide frames (what was rebuilt and blitted). */
+uint64_t s_perf_glide_px = 0;
 uint64_t s_perf_blit_px = 0;
 /** Current glide frame interval (ms): stretched when frames get expensive. */
 unsigned long s_glide_interval_ms = config::kRadarGlideFrameMs;
@@ -2668,6 +3310,15 @@ unsigned long s_perf_window_ms = 0;
 constexpr unsigned long kPerfLogMs = 60000;
 
 void perfTick() {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  const uint32_t tag_hits = s_tag_hits;
+  const uint32_t tag_builds = s_tag_builds;
+  const uint32_t tag_build_us = s_tag_build_us;
+#else
+  constexpr uint32_t tag_hits = 0;
+  constexpr uint32_t tag_builds = 0;
+  constexpr uint32_t tag_build_us = 0;
+#endif
   const unsigned long now = millis();
   if (s_perf_window_ms == 0) {
     s_perf_window_ms = now;
@@ -2679,20 +3330,33 @@ void perfTick() {
   Serial.printf(
       "[perf] radar %lus: full n=%u avg=%.1f max=%.1f ms | region n=%u avg=%.1f max=%.1f ms | "
       "blit n=%u avg=%.1f max=%.1f ms %luk px | sweep n=%u avg=%.2f max=%.1f ms | "
-      "glide n=%u avg=%.2f max=%.1f ms ivl=%lums\n",
+      "glide n=%u avg=%.2f max=%.1f ms ivl=%lums %luk px | parts clipped=%lu saved=%lu | "
+      "tags cached=%lu built=%lu (%.1f ms)\n",
       (now - s_perf_window_ms) / 1000UL, static_cast<unsigned>(s_perf_full.n),
       s_perf_full.avgMs(), s_perf_full.maxMs(), static_cast<unsigned>(s_perf_region.n),
       s_perf_region.avgMs(), s_perf_region.maxMs(), static_cast<unsigned>(s_perf_blit.n),
       s_perf_blit.avgMs(), s_perf_blit.maxMs(),
       static_cast<unsigned long>(s_perf_blit_px / 1000ULL), static_cast<unsigned>(s_perf_sweep.n),
       s_perf_sweep.avgMs(), s_perf_sweep.maxMs(), static_cast<unsigned>(s_perf_glide.n),
-      s_perf_glide.avgMs(), s_perf_glide.maxMs(), s_glide_interval_ms);
+      s_perf_glide.avgMs(), s_perf_glide.maxMs(), s_glide_interval_ms,
+      static_cast<unsigned long>(s_perf_glide_px / 1000ULL),
+      static_cast<unsigned long>(s_clipped_items), static_cast<unsigned long>(s_saved_items),
+      static_cast<unsigned long>(tag_hits), static_cast<unsigned long>(tag_builds),
+      static_cast<double>(tag_build_us) / 1000.0);
   s_perf_full = PerfStat{};
   s_perf_glide = PerfStat{};
   s_perf_region = PerfStat{};
   s_perf_blit = PerfStat{};
   s_perf_sweep = PerfStat{};
   s_perf_blit_px = 0;
+  s_perf_glide_px = 0;
+  s_clipped_items = 0;
+  s_saved_items = 0;
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  s_tag_hits = 0;
+  s_tag_builds = 0;
+  s_tag_build_us = 0;
+#endif
   s_perf_window_ms = now;
 }
 
@@ -2733,11 +3397,6 @@ bool rebuildContentBase(bool refresh_views) {
   return true;
 }
 
-#if defined(FLIGHTSCNR_SIM)
-/** Simulator only: compare every region rebuild with a full one ([selfcheck] lines). */
-constexpr bool kRegionSelfCheck = false;
-#endif
-
 /** Larger than this, a region rebuild costs about what a full one does. */
 constexpr int kRegionMaxPixels = radar::kSize * radar::kSize * 45 / 100;
 
@@ -2752,6 +3411,11 @@ bool rebuildContentRegion(const RegionList& region) {
     return false;
   }
   const uint32_t t0 = micros();
+#if defined(FLIGHTSCNR_SIM)
+  // What the self-check's full rebuild must see unchanged to be comparable.
+  const bool check_pulse = services::alert::pulsePhase();
+  const uint32_t check_ring = alertFlashPhase();
+#endif
   for (int i = 0; i < region.count; ++i) {
     copyBgRegionToContent(region.rects[i]);
     paintAlertRing(region.rects[i]);
@@ -2769,7 +3433,7 @@ bool rebuildContentRegion(const RegionList& region) {
   }
   s_perf_region.add(micros() - t0);
 #if defined(FLIGHTSCNR_SIM)
-  if (kRegionSelfCheck) {
+  if (simSelfCheck()) {
     // A region rebuild must match a full rebuild pixel for pixel.
     static uint16_t* region_px = nullptr;
     const size_t px = static_cast<size_t>(radar::kSize) * radar::kSize;
@@ -2779,11 +3443,33 @@ bool rebuildContentRegion(const RegionList& region) {
     memcpy(region_px, s_content.buffer(), px * sizeof(uint16_t));
     rebuildContentBase(false);
     size_t diff = 0;
+    int dx0 = radar::kSize;
+    int dy0 = radar::kSize;
+    int dx1 = -1;
+    int dy1 = -1;
     for (size_t i = 0; i < px; ++i) {
-      diff += region_px[i] != s_content.buffer()[i] ? 1 : 0;
+      if (region_px[i] != s_content.buffer()[i]) {
+        ++diff;
+        const int x = static_cast<int>(i % radar::kSize);
+        const int y = static_cast<int>(i / radar::kSize);
+        dx0 = std::min(dx0, x);
+        dy0 = std::min(dy0, y);
+        dx1 = std::max(dx1, x);
+        dy1 = std::max(dy1, y);
+      }
     }
-    Serial.printf("[selfcheck] region rects=%d px=%d diff=%u\n", region.count, region.area(),
-                  static_cast<unsigned>(diff));
+    // The alert pulse or ring blink flipping meanwhile (the checked full rebuild is
+    // slow) changes highlighted planes or the ring by design: not comparable.
+    const bool comparable =
+        services::alert::pulsePhase() == check_pulse && alertFlashPhase() == check_ring;
+    s_selfcheck.regions += comparable ? 1 : 0;
+    s_selfcheck.region_skipped += comparable ? 0 : 1;
+    if (diff != 0 && comparable) {
+      ++s_selfcheck.region_bad;
+      Serial.printf("[selfcheck] region rects=%d px=%d diff=%u in %d,%d..%d,%d\n", region.count,
+                    region.area(), static_cast<unsigned>(diff), dx0, dy0, dx1, dy1);
+    }
+    selfCheckReport();
   }
 #endif
   return true;
@@ -3314,6 +4000,25 @@ IntRect aircraftMarkerBounds(int x, int y, const label_layout::Box& tag) {
       IntRect(min_x, min_y, max_x - min_x + 1, max_y - min_y + 1));
 }
 
+/** The rects a plane's drawing covers, for the dirty diff: on the 4C one per part
+ *  (symbol or rim icon, then the tag), elsewhere one box around both. */
+int planeDirtyRects(const PlaneView& v, IntRect* out) {
+  if (v.beyond) {
+    out[0] = clampRectToScreen(dotBounds(v));
+    return 1;
+  }
+  if (!kPreciseRepaint) {
+    out[0] = aircraftMarkerBounds(v.x, v.y, v.tag_box);
+    return 1;
+  }
+  out[0] = clampRectToScreen(symbolBounds(v));
+  int n = 1;
+  if (!v.tag_box.empty()) {
+    out[n++] = clampRectToScreen(tagBounds(v));
+  }
+  return n;
+}
+
 /** Markers from the current views (hidden planes have none). */
 size_t collectAircraftMarkers(CachedAircraftMarker* markers, size_t max_markers) {
   if (markers == nullptr || max_markers == 0) {
@@ -3334,17 +4039,19 @@ size_t collectAircraftMarkers(CachedAircraftMarker* markers, size_t max_markers)
                                        (v.emergency ? 4 : 0));
     marker.text_hash = tagTextHash(v.text);
     marker.disp_track = v.disp_track;
+    marker.rect_count = static_cast<uint8_t>(planeDirtyRects(v, marker.rects));
   }
   return count;
 }
 
-IntRect markerBounds(const CachedAircraftMarker& marker) {
-  if (marker.beyond_dot) {
-    const int dot_r = dotBoundRadiusPx();
-    return clampRectToScreen(IntRect(marker.x - dot_r, marker.y - dot_r, dot_r * 2 + 1,
-                                     dot_r * 2 + 1));
+void addMarkerRects(const CachedAircraftMarker& marker, RegionList* out) {
+  for (int i = 0; i < marker.rect_count; ++i) {
+    regionAdd(out, marker.rects[i]);
   }
-  return aircraftMarkerBounds(marker.x, marker.y, marker.tag_box);
+}
+
+bool sameRect(const IntRect& a, const IntRect& b) {
+  return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
 }
 
 bool aircraftIdentityMatch(const services::adsb::Aircraft& a,
@@ -3356,23 +4063,9 @@ bool aircraftIdentityMatch(const services::adsb::Aircraft& a,
   return fabsf(a.lat - b.lat) < kPosEps && fabsf(a.lon - b.lon) < kPosEps;
 }
 
-bool markerVisualChanged(const CachedAircraftMarker& prev,
-                         const CachedAircraftMarker& curr) {
-  if (prev.beyond_dot != curr.beyond_dot) {
-    return true;
-  }
-  if (prev.x != curr.x || prev.y != curr.y) {
-    return true;
-  }
-  // A tag can change slot or tier while its own aircraft sits still, when
-  // traffic around it moves. Erasing only the old symbol would strand the text.
-  if (!prev.tag_box.sameAs(curr.tag_box)) {
-    return true;
-  }
-  // The icon as drawn: on the 4C it eases between polls in the icon cache's steps.
-  if (fabsf(prev.disp_track - curr.disp_track) > 0.5f) {
-    return true;
-  }
+/** Anything about the plane's look that can change its pixels without moving any of
+ *  its rects. */
+bool markerLookChanged(const CachedAircraftMarker& prev, const CachedAircraftMarker& curr) {
   if (strcmp(prev.plane.callsign, curr.plane.callsign) != 0) {
     return true;
   }
@@ -3403,38 +4096,63 @@ bool markerVisualChanged(const CachedAircraftMarker& prev,
   return false;
 }
 
-/** Add the old and new bounds of every marker that moved or changed look. */
+/** One plane, last frame and now: repaint everything it covered and covers when its look
+ *  or layout changed, else only the parts that moved or (the symbol) turned. */
+void addMarkerChange(const CachedAircraftMarker& prev, const CachedAircraftMarker& curr,
+                     RegionList* out) {
+  // A tag can change slot or tier while its own aircraft sits still, when traffic
+  // around it moves: its part rects then differ in number or place.
+  if (prev.beyond_dot != curr.beyond_dot || prev.rect_count != curr.rect_count ||
+      !prev.tag_box.sameAs(curr.tag_box) || markerLookChanged(prev, curr)) {
+    addMarkerRects(prev, out);
+    addMarkerRects(curr, out);
+    return;
+  }
+  for (int i = 0; i < curr.rect_count; ++i) {
+    // Part 0 is the symbol: it also changes when the plane moves or its icon turns
+    // (the icon eases between polls in the icon cache's steps on the 4C).
+    const bool symbol_changed = i == 0 && (prev.x != curr.x || prev.y != curr.y ||
+                                           fabsf(prev.disp_track - curr.disp_track) > 0.5f);
+    if (symbol_changed || !sameRect(prev.rects[i], curr.rects[i])) {
+      regionAdd(out, prev.rects[i]);
+      regionAdd(out, curr.rects[i]);
+    }
+  }
+}
+
+/** Add the old and new rects of every marker that moved or changed look. */
 void addChangedMarkerBounds(const CachedAircraftMarker* current, size_t curr_count,
                             RegionList* out) {
   memset(s_marker_prev_used, 0, sizeof(s_marker_prev_used));
 
   for (size_t c = 0; c < curr_count; ++c) {
     int prev_i = -1;
-    for (size_t p = 0; p < s_prev_aircraft_marker_count; ++p) {
+    // Same slot first: glide frames (and most polls) list the planes in the same
+    // order, so the search below is the exception.
+    if (c < s_prev_aircraft_marker_count && !s_marker_prev_used[c] &&
+        aircraftIdentityMatch(s_prev_aircraft_markers[c].plane, current[c].plane)) {
+      prev_i = static_cast<int>(c);
+    }
+    for (size_t p = 0; prev_i < 0 && p < s_prev_aircraft_marker_count; ++p) {
       if (s_marker_prev_used[p]) {
         continue;
       }
       if (aircraftIdentityMatch(s_prev_aircraft_markers[p].plane, current[c].plane)) {
         prev_i = static_cast<int>(p);
-        break;
       }
     }
 
     if (prev_i >= 0) {
       s_marker_prev_used[static_cast<size_t>(prev_i)] = true;
-      if (markerVisualChanged(s_prev_aircraft_markers[static_cast<size_t>(prev_i)],
-                              current[c])) {
-        regionAdd(out, markerBounds(s_prev_aircraft_markers[static_cast<size_t>(prev_i)]));
-        regionAdd(out, markerBounds(current[c]));
-      }
+      addMarkerChange(s_prev_aircraft_markers[static_cast<size_t>(prev_i)], current[c], out);
     } else {
-      regionAdd(out, markerBounds(current[c]));
+      addMarkerRects(current[c], out);
     }
   }
 
   for (size_t p = 0; p < s_prev_aircraft_marker_count; ++p) {
     if (!s_marker_prev_used[p]) {
-      regionAdd(out, markerBounds(s_prev_aircraft_markers[p]));
+      addMarkerRects(s_prev_aircraft_markers[p], out);
     }
   }
 }
@@ -3507,8 +4225,9 @@ bool glideTick(unsigned long now) {
 
 /** Stretch the glide interval so glide frames stay a small share of the loop: about
  *  1/6 of the time (cost x 6), between kRadarGlideFrameMs and kRadarGlideFrameMaxMs. */
-void noteGlideCost(uint32_t us) {
+void noteGlideCost(uint32_t us, int dirty_px) {
   s_perf_glide.add(us);
+  s_perf_glide_px += static_cast<uint64_t>(dirty_px);
   const unsigned long want = static_cast<unsigned long>(us) * 6UL / 1000UL;
   unsigned long ivl = (s_glide_interval_ms + want) / 2;  // settle over a few frames
   ivl = std::max(ivl, config::kRadarGlideFrameMs);
@@ -3646,6 +4365,7 @@ void radarDisplayRefreshSweep() {
   // Gliding planes: their old and new spots join the dirty rects of this frame.
   const uint32_t glide_t0 = micros();
   const bool glided = glideTick(now);
+  const int glide_px = !glided ? 0 : s_dirty.full ? radar::kSize * radar::kSize : s_dirty.area();
 
   if (!s_dirty.empty() || !s_content_base_valid) {
     if (!rebuildAndBlitDirty(glided)) {
@@ -3665,7 +4385,7 @@ void radarDisplayRefreshSweep() {
     }
   }
   if (glided) {
-    noteGlideCost(micros() - glide_t0);
+    noteGlideCost(micros() - glide_t0, glide_px);
   }
 
   if (draw_sweep) {

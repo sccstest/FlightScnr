@@ -100,6 +100,21 @@ class PlaneGfx {
    */
   bool stringCoverage(const char* text, int16_t x, int16_t y, uint8_t* mask, int mask_w,
                       int mask_h) const;
+  /** One pixel of a string: 4-bit coverage a4 (1..15) at (x, y). */
+  using StringPixelFn = void (*)(void* ctx, int x, int y, uint8_t a4);
+  /**
+   * Every pixel drawString(text, x, y) blends into a RAM target (transparent text)
+   * with `datum` and the current font, in the order it blends them and unclipped:
+   * same glyph placement (datum, tabular digits, 2x2 snap). Blending each one with
+   * hardware::aa::blend565a4() in that order gives exactly drawString()'s pixels, so
+   * a caller can cache a string and replay it. False without an anti-aliased font.
+   */
+  bool forEachStringPixel(const char* text, int16_t x, int16_t y, TextDatum datum,
+                          StringPixelFn fn, void* ctx) const;
+  /** Box [x0, x1) x [y0, y1) holding every pixel forEachStringPixel() can report (the
+   *  glyph cells). False when the string draws nothing or there is no AA font. */
+  bool stringInkBounds(const char* text, int16_t x, int16_t y, TextDatum datum, int16_t* x0,
+                       int16_t* y0, int16_t* x1, int16_t* y1) const;
 
   void startWrite();
   void endWrite();
@@ -182,6 +197,12 @@ class PlaneGfx {
                         uint16_t color);
   void mapDatum(const char* text, int16_t x, int16_t y, int16_t* out_x,
                 int16_t* out_y) const;
+  void mapDatumAs(TextDatum datum, const char* text, int16_t x, int16_t y, int16_t* out_x,
+                  int16_t* out_y) const;
+  /** drawAaString()'s glyph walk: fn(ox, oy, glyph) for each glyph with pixels, at its
+   *  top-left, from the datum-mapped and snapped cursor. */
+  template <typename Fn>
+  void forEachAaGlyph(const char* text, int16_t x, int16_t y, TextDatum datum, Fn&& fn) const;
   void getAaTextBounds(const char* text, int16_t x, int16_t y, int16_t* x1,
                        int16_t* y1, uint16_t* w, uint16_t* h) const;
   void drawAaString(const char* text, int16_t cursor_x, int16_t cursor_y);

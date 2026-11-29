@@ -144,6 +144,13 @@ same tiles, zoom, projection, rotation and color adjustments. It writes
   progress, with the ISS marker on the radar edge.
   Tap the top banner (around 360,95) to open the launch / pass details.
 
+- `FLIGHTSCNR_SIM_SELFCHECK=1` (environment variable) turns on the radar's drawing
+  self-checks, which make it slow: every region rebuild (gliding planes, alert pulse)
+  is compared with a full rebuild, every item drawn in a full rebuild must leave the
+  pixels outside its bounds alone, and every cached plane tag must match drawing it
+  from scratch. `[selfcheck]` lines every 10 s count them; any failure gets its own
+  line. Run it after changing how planes, tags or their bounds are drawn.
+
 All of these can be repeated. Example: tap the disclaimer's Accept at 8 s, screenshot
 the radar at 20 s, tap the middle at 34 s, screenshot at 38 s.
 

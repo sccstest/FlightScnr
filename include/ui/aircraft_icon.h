@@ -4,6 +4,10 @@
 
 class PlaneGfx;
 
+namespace hardware {
+class RowClip;
+}
+
 namespace services::adsb {
 struct Aircraft;
 }
@@ -22,9 +26,26 @@ bool isHelicopterIcon(uint8_t category);
  *  business jet, glider, balloon. */
 bool isGeneralAviationIcon(uint8_t category);
 
-/** Draw tinted, heading-rotated silhouette. Returns false → caller should vector-fallback. */
+/** Draw tinted, heading-rotated silhouette. Returns false → caller should vector-fallback.
+ *  With a clip (RAM targets only), only the pixels it lets through are painted; false
+ *  then also when the target has no framebuffer. */
 bool draw(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color, uint8_t category,
-          int base_side_px);
+          int base_side_px, const hardware::RowClip* clip = nullptr);
+
+/** Pixels draw() can touch for one icon, relative to its center: [x0, x1) x [y0, y1).
+ *  A plain aggregate (no member initializers), so Extent{x0, y0, x1, y1} also builds
+ *  with the S3 toolchain's C++11; Extent{} is all zero. */
+struct Extent {
+  int16_t x0;
+  int16_t y0;
+  int16_t x1;
+  int16_t y1;
+};
+
+/** Exact extent of what draw() paints for this icon at this heading (drop shadow
+ *  included), from its cached mask (built on a miss; draw() then reuses it). False
+ *  when draw() would not draw it (no icon, absurd size, out of memory). */
+bool extent(uint8_t category, int base_side_px, float heading_deg, Extent* out);
 
 /** Farthest pixel offset from the center that draw() can touch at this base side,
  *  for the largest icon (some are scaled up, e.g. the glider at 150%), drop shadow
