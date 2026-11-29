@@ -124,6 +124,10 @@ void fetchProcessReady(bool enrich_routes = true);
 /** Acknowledge fetchReady (call before reading aircraft for display). */
 void fetchConsume();
 
+/** Empty aircraftList() (an outage left only stale planes). The next good poll fills
+ *  it again; lastFetchOkAgeMs() is unchanged. Loop task only. */
+void clearAircraft();
+
 /** Recover from a hung background fetch (call from main loop). */
 void fetchWatchdog(unsigned long now_ms);
 

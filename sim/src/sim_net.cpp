@@ -28,6 +28,10 @@ WiFiClass WiFi;
 //   --offline            Wi-Fi down and every HTTP request fails, for the whole run
 //   --wifi-down A[:B]    WiFi.status() reports disconnected from A s to B s (B omitted = forever)
 //   --feed-down A[:B]    Wi-Fi stays up but every HTTP request fails from A s to B s
+//   --slow-net MS[:PCT[:A[:B]]]  every HTTP request first waits MS ms (a slow uplink),
+//                        then PCT % of them time out (random), from A s to B s
+//   --fail-host TEXT     every HTTP request whose URL contains TEXT fails (repeatable),
+//                        e.g. planespotters or adsbdb, to test the flight detail page
 // FLIGHTSCNR_SIM_OFFLINE=1 in the environment is the same as --offline.
 // Times are seconds since the simulator started (the --tap/--shot clock).
 // Read from the process command line here so sim_main.cpp needs no changes.
@@ -45,6 +49,10 @@ struct FaultWindow {
 struct NetFaults {
   FaultWindow wifi;
   FaultWindow http;
+  FaultWindow slow;       // --slow-net window
+  int slow_ms = 0;        // stall before each request
+  int slow_fail_pct = 0;  // share of slow requests that then time out
+  std::vector<std::string> fail_hosts;
 };
 
 void parseWindow(const char* v, FaultWindow* w) {
@@ -69,6 +77,18 @@ const NetFaults& netFaults() {
         parseWindow(next, &out.wifi);
       } else if (strcmp(__argv[i], "--feed-down") == 0 && next != nullptr) {
         parseWindow(next, &out.http);
+      } else if (strcmp(__argv[i], "--slow-net") == 0 && next != nullptr) {
+        int ms = 0, pct = 0;
+        double a = 0, b = -1;
+        const int n = sscanf(next, "%d:%d:%lf:%lf", &ms, &pct, &a, &b);
+        if (n >= 1) {
+          out.slow_ms = ms < 0 ? 0 : ms;
+          out.slow_fail_pct = n >= 2 ? (pct < 0 ? 0 : pct > 100 ? 100 : pct) : 0;
+          out.slow.from_s = n >= 3 ? a : 0;
+          out.slow.to_s = n >= 4 ? b : -1;
+        }
+      } else if (strcmp(__argv[i], "--fail-host") == 0 && next != nullptr) {
+        out.fail_hosts.emplace_back(next);
       }
     }
     if (offline) {
@@ -78,6 +98,13 @@ const NetFaults& netFaults() {
     if (out.wifi.from_s >= 0 || out.http.from_s >= 0) {
       printf("[sim] fault injection: wifi-down %.0f..%.0f s, feed-down %.0f..%.0f s (-1 = off/forever)\n",
              out.wifi.from_s, out.wifi.to_s, out.http.from_s, out.http.to_s);
+    }
+    if (out.slow.from_s >= 0) {
+      printf("[sim] slow network: +%d ms per request, %d%% time out, %.0f..%.0f s\n",
+             out.slow_ms, out.slow_fail_pct, out.slow.from_s, out.slow.to_s);
+    }
+    for (const std::string& h : out.fail_hosts) {
+      printf("[sim] failing every request to *%s*\n", h.c_str());
     }
     return out;
   }();
@@ -359,6 +386,20 @@ int HTTPClient::sendRequest(const char* type, const uint8_t* payload, size_t siz
     // Like a dead uplink: a short stall, then a refused connection.
     delay(300);
     return HTTPC_ERROR_CONNECTION_REFUSED;
+  }
+  for (const std::string& h : netFaults().fail_hosts) {
+    if (strstr(url_.c_str(), h.c_str()) != nullptr) {
+      delay(300);
+      return HTTPC_ERROR_CONNECTION_REFUSED;
+    }
+  }
+  if (netFaults().slow.active(simNowS())) {
+    // A slow, lossy uplink: every request stalls first; some then time out.
+    delay(static_cast<unsigned long>(netFaults().slow_ms));
+    if (netFaults().slow_fail_pct > 0 &&
+        static_cast<int>(esp_random() % 100U) < netFaults().slow_fail_pct) {
+      return HTTPC_ERROR_READ_TIMEOUT;
+    }
   }
 
   const std::wstring wurl = widen(url_);

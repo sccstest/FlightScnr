@@ -40,6 +40,12 @@ uint16_t parseTimeStr(const char* str, uint16_t fallback) {
 uint16_t currentMinuteOfDay() {
   struct tm local {};
   const time_t now = time(nullptr);
+  // Before NTP (or the HTTP Date fallback) sets the clock it reads 1970: that is no
+  // time of day, and in some zones it falls inside the night window, so a power-up
+  // without internet went dark or dimmed in the middle of the day.
+  if (now < 1600000000) {
+    return UINT16_MAX;
+  }
   if (localtime_r(&now, &local) == nullptr) {
     return UINT16_MAX;
   }

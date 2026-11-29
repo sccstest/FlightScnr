@@ -124,6 +124,17 @@ same tiles, zoom, projection, rotation and color adjustments. It writes
 - `--wifi-down A[:B]` drops Wi-Fi from A to B seconds. Leave out B to keep it down.
 - `--feed-down A[:B]` keeps Wi-Fi up but fails every HTTP request from A to B seconds.
   Use these to check the radar's "No Wi-Fi" and "Flight data offline" badges.
+  With `--offline` (or `--wifi-down 0`) the boot stops on the setup portal screen, as
+  the device does when no saved network answers; use `--wifi-down 3` for "Wi-Fi
+  lost right after boot".
+- `--slow-net MS[:PCT[:A[:B]]]` makes every HTTP request wait MS ms first (a slow
+  uplink) and then time out PCT % of the time, from A to B seconds (default: the
+  whole run). Example: `--slow-net 4000:30`.
+- `--fail-host TEXT` fails every request whose URL contains TEXT (repeatable), e.g.
+  `--fail-host planespotters --fail-host adsbdb` for a flight detail page without
+  photo or route.
+- `--clock-unset [SEC]` makes the clock read 1970 (an unset clock before NTP) until
+  SEC seconds after start, then the PC's time; leave SEC out to keep it unset.
 - `--fake-plane SEC:TYPE:CALLSIGN:REG[:MIL[:BEARING[:MILES[:HEADING[:KNOTS[:HEX[:SQUAWK]]]]]]]`
   (temporary test aid) adds one made-up aircraft to every adsb.fi response from SEC
   seconds on, so the notable-aircraft alarm can be tested without waiting for a real

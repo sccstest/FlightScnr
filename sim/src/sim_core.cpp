@@ -81,6 +81,46 @@ extern "C" uint32_t ledcWriteTone(uint8_t, uint32_t freq) { return freq; }
 extern "C" uint32_t ledcChangeFrequency(uint8_t, uint32_t freq, uint8_t) { return freq; }
 extern "C" bool ledcDetach(uint8_t) { return true; }
 
+// --- Clock before NTP: --clock-unset SEC makes time() read like an unset RTC
+// (1970-01-01 plus uptime) until SEC seconds after start, then the PC's time (as if
+// NTP synced then). Leave SEC out (or 0) to keep it unset for the whole run. The
+// firmware calls the CRT's time(), an inline wrapper that calls _time64 through
+// the import pointer __imp__time64; defining that pointer here redirects it.
+namespace {
+double s_clock_unset_until_s = -1;  // <0: off; 0: forever
+bool s_clock_unset_parsed = false;
+__time64_t simTime64(__time64_t* out) {
+  if (!s_clock_unset_parsed) {
+    s_clock_unset_parsed = true;
+    for (int i = 1; i < __argc; ++i) {
+      if (strcmp(__argv[i], "--clock-unset") == 0) {
+        s_clock_unset_until_s = i + 1 < __argc && __argv[i + 1][0] != '-' ? atof(__argv[i + 1]) : 0;
+        printf("[sim] clock unset until %.0f s (0 = whole run)\n", s_clock_unset_until_s);
+      }
+    }
+  }
+  const double up_s = static_cast<double>(millis()) / 1000.0;
+  __time64_t t;
+  if (s_clock_unset_until_s >= 0 && (s_clock_unset_until_s == 0 || up_s < s_clock_unset_until_s)) {
+    t = static_cast<__time64_t>(up_s);
+  } else {
+    t = static_cast<__time64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+  }
+  if (out != nullptr) *out = t;
+  return t;
+}
+}  // namespace
+// Both symbols of the CRT's import entry are defined here, so the linker never pulls
+// that entry in (defining only one clashes with it).
+extern "C" __time64_t simTime64Sym(__time64_t* out) __asm__("_time64");
+extern "C" __time64_t simTime64Sym(__time64_t* out) { return simTime64(out); }
+extern "C" {
+__time64_t (*simTime64Imp)(__time64_t*) __asm__("__imp__time64") = simTime64;
+}
+
 // --- Time: the PC clock is already correct, so NTP setup is a no-op and local
 // time is the PC's own time zone (the device would use the radar center's zone).
 extern "C" void configTime(long, int, const char*, const char*, const char*) {}

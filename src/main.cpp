@@ -687,11 +687,14 @@ void completeDeferredRadarDraw() {
 }
 
 void showRadar() {
-  if (WiFi.status() != WL_CONNECTED) {
+  // Drawn with or without Wi-Fi: during an outage the radar keeps sweeping with its
+  // "No Wi-Fi" pill. (It used to return here, so any way back to the radar while the
+  // link was down -- the boot splash ending, a detail or settings timeout, night mode
+  // ending -- left the previous screen frozen on the panel until Wi-Fi returned.)
+  // Before the first connect the boot / setup screen stays: the radar has no map
+  // or disclaimer yet (startOnlineServices() starts that flow).
+  if (!g_online_services_started) {
     g_radar_visible = false;
-    g_radar_visible_since_ms = 0;
-    g_radar_full_draw_pending = false;
-    g_radar_full_draw_pending_since_ms = 0;
     return;
   }
   ui::flightDetailReleaseSprite();
@@ -723,9 +726,9 @@ void showRadar() {
 }
 
 void showFlightDetail() {
-  if (WiFi.status() != WL_CONNECTED) {
-    return;
-  }
+  // Drawn without Wi-Fi too (planes held from the last poll; route and photo lookups
+  // fail softly). Returning here left the radar frozen behind a detail screen that
+  // never appeared after a tap during an outage.
   // Detail compositing uses a PSRAM sprite; only the brief sprite-release
   // handshake must block. Do not hard-gate on panel SPI max_blk — that left
   // devices stuck at ~9.7 KB max_blk never redrawing / never enriching.
@@ -998,15 +1001,11 @@ void applySettingsLive() {
 
   switch (g_screen) {
     case AppScreen::Radar:
-      if (WiFi.status() == WL_CONNECTED) {
-        showRadar();
-      }
+      showRadar();
       break;
     case AppScreen::FlightDetail:
-      if (WiFi.status() == WL_CONNECTED) {
-        showFlightDetail();
-        requestFlightDetailRouteEnrich(true);
-      }
+      showFlightDetail();
+      requestFlightDetailRouteEnrich(true);
       break;
     case AppScreen::Settings:
       showSettings();
@@ -1103,9 +1102,7 @@ void returnToRadar(bool from_idle_timeout = false, bool manual_navigation = fals
   inputDiscardPendingInteractions();
   g_screen = AppScreen::Radar;
   g_radar_visible = false;
-  if (WiFi.status() == WL_CONNECTED) {
-    showRadar();
-  }
+  showRadar();
   // Settings / detail / clock leave: re-alert any watch targets still in range.
   if (from_screen != AppScreen::Radar) {
     services::alert::notifyRadarResumed();
@@ -1647,9 +1644,7 @@ void tickOffHours() {
     hardware::displayBrightnessRestore();
     g_auto_idle_clock = false;
     g_screen = AppScreen::Radar;
-    if (WiFi.status() == WL_CONNECTED) {
-      showRadar();
-    }
+    showRadar();
     Serial.println("[offhours] exiting night mode");
   }
 }
@@ -2763,6 +2758,38 @@ static void tickLinkStatus() {
   }
 }
 
+/** Outage ("No Wi-Fi" / "Flight data offline" up): the last planes glide on for a
+ *  few seconds (ui/plane_motion) and then hold. Once the newest good data is
+ *  kOutageClearAircraftMs old, fade them off the scope rather than leave them frozen
+ *  where they were; the pill says why it is empty, and the next good poll brings
+ *  the traffic back. Not while flight detail is open (it would turn into "No
+ *  aircraft" under the reader); that page times out to the radar, which clears then. */
+static void tickOutageAircraft() {
+#if !defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // 4C only (it has the status pill and gliding planes); other boards keep the
+  // last planes on screen during an outage, as before.
+  return;
+#endif
+  if (ui::radarDisplayLinkStatus() == ui::RadarLinkStatus::Ok ||
+      services::adsb::aircraftCount() == 0 || g_screen == AppScreen::FlightDetail) {
+    return;
+  }
+  const uint32_t age_ms = services::adsb::lastFetchOkAgeMs();
+  if (age_ms == UINT32_MAX || age_ms < config::kOutageClearAircraftMs) {
+    return;
+  }
+  Serial.printf("[link] outage: data %lus old, clearing %u stale aircraft\n",
+                static_cast<unsigned long>(age_ms / 1000UL),
+                static_cast<unsigned>(services::adsb::aircraftCount()));
+  services::adsb::clearAircraft();
+  if (g_screen == AppScreen::Radar && g_radar_visible && !g_radar_full_draw_pending) {
+    const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
+    ui::radarDisplayRefreshAircraft();
+  } else {
+    ui::radarDisplayInvalidateAircraft();
+  }
+}
+
 void setup() {
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C) && !defined(FLIGHTSCNR_SIM)
   // Must precede begin(). With the zero timeout below, a line that does not fit in
@@ -2942,9 +2969,7 @@ static void loopBody() {
       // the panel relights) must not open flight detail or the clock a moment later.
       inputDiscardPendingInteractions();
       g_screen = AppScreen::Radar;
-      if (WiFi.status() == WL_CONNECTED) {
-        showRadar();
-      }
+      showRadar();
       Serial.println("[offhours] manual wake (knob press, 5 min override)");
     } else {
       if (services::offhours::mode() == services::offhours::Mode::Dim) {
@@ -2956,6 +2981,9 @@ static void loopBody() {
       settingsWebPoll();
       tickDiagLog();
       g_outage_timers_paused = true;
+      // Same 1 ms yield as the end of a day pass: without it the night loop spun
+      // flat out all night (millions of passes a minute in the simulator).
+      delay(1);
       return;
     }
   }
@@ -3028,8 +3056,16 @@ static void loopBody() {
       // Keep the radar sweeping with a "No Wi-Fi" badge instead of freezing the
       // last frame, so the outage doesn't look like a hung device.
       tickLinkStatus();
-      if (g_screen == AppScreen::Radar && g_radar_visible) {
-        tickRadarAnimation();
+      tickOutageAircraft();
+      // Not before the first connect: the boot setup / "could not connect" screen
+      // stays until startOnlineServices() runs the disclaimer -> radar flow.
+      if (g_online_services_started && g_screen == AppScreen::Radar) {
+        if (!g_radar_visible) {
+          showRadar();
+        } else {
+          completeDeferredRadarDraw();
+          tickRadarAnimation();
+        }
       }
 
       const unsigned long down_ms = millis() - g_wifi_down_since;
@@ -3085,6 +3121,7 @@ static void loopBody() {
     }
     tickSettingsWebKeepAlive(millis());
     tickLinkStatus();
+    tickOutageAircraft();
     if (g_screen == AppScreen::Radar) {
       if (!g_radar_visible) {
         showRadar();

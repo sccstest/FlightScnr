@@ -52,6 +52,10 @@ constexpr unsigned long kFetchRetryCooldownMs = 15000UL;
 constexpr unsigned long kFetchSoftRetryMs = 600UL;
 /** Heap still tight after a drain — back off longer to avoid log/CPU spam. */
 constexpr unsigned long kFetchHeapRetryMs = 1800UL;
+/** Network failures in a row for one selection before it gives up (no internet, or
+ *  the photo service is down). It used to retry every 0.6 s for as long as the page
+ *  stayed open, and the page never settled ("took too long" text after 30 s). */
+constexpr uint8_t kNetFailGiveUp = 3;
 
 struct MetaEntry {
   char hex[7] = {};
@@ -593,6 +597,9 @@ enum class JobEnd : uint8_t { Ok, SoftFail, HardFail, HeapFail };
 
 // Latched when a job ends HardFail for the current generation (survives consume()).
 std::atomic<uint32_t> s_hard_done_generation{0};
+// Network failures in a row for s_net_fail_generation (worker task only).
+uint32_t s_net_fail_generation = 0;
+uint8_t s_net_fail_count = 0;
 
 void finishJob(JobEnd end) {
   s_job_running = false;
@@ -623,6 +630,26 @@ void finishJob(JobEnd end) {
   strncpy(s_ready_callsign, s_job_callsign, sizeof(s_ready_callsign) - 1);
   s_ready_ok = end == JobEnd::Ok && decodedValid();
   s_ready = true;  // last: the loop reads the fields above once it sees this
+}
+
+/** A request for this selection failed on the network: retry soon, but after
+ *  kNetFailGiveUp in a row settle without a photo (the page keeps its layout without
+ *  the image). Choosing another plane, or reopening this one, tries again. */
+void finishNetFail() {
+  const uint32_t gen = s_job_generation.load();
+  if (gen != s_net_fail_generation) {
+    s_net_fail_generation = gen;
+    s_net_fail_count = 0;
+  }
+  if (++s_net_fail_count >= kNetFailGiveUp &&
+      selectionMatches(s_job_callsign, s_job_generation)) {
+    Serial.printf("[photo] %s: no photo after %u network failures\n", s_job_hex,
+                  static_cast<unsigned>(s_net_fail_count));
+    clearDecoded();
+    finishJob(JobEnd::HardFail);
+    return;
+  }
+  finishJob(JobEnd::SoftFail);
 }
 
 /** Lowercase, letters/digits only ("A-320neo" -> "a320neo") for loose title matching. */
@@ -820,7 +847,7 @@ void photoJob() {
     if (!fetchJsonMeta(s_job_hex, &local)) {
       // Network/parse failure — soft retry. Do not poison the meta cache as
       // "no photo" or a blip permanently blanks the image slot.
-      finishJob(JobEnd::SoftFail);
+      finishNetFail();
       return;
     }
     meta = allocMeta(s_job_hex);
@@ -864,7 +891,7 @@ void photoJob() {
   PsramPayload jpeg;
   if (!fetchJpeg(meta->thumb_url, &jpeg)) {
     // Network/proxy blip or scrollaway mid-download — soft so we retry soon.
-    finishJob(JobEnd::SoftFail);
+    finishNetFail();
     return;
   }
 

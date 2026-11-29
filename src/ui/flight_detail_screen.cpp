@@ -1002,8 +1002,10 @@ void formatTypeLine(const services::adsb::Aircraft& ac, char* out, size_t out_le
 constexpr int kTypeMaxLines = 2;
 constexpr int kFailsafeMaxLines = 3;
 constexpr char kFetchingDetails[] = "Looking up flight...";
-constexpr char kEnrichFailsafeMsg[] =
-    "Data fetch took too long, please try again in a few seconds";
+// Shown when the route / photo lookups are still running after 30 s (slow or no
+// internet). It used to read "Data fetch took too long, please try again in a few
+// seconds": an error, and an instruction the owner can't act on (the page retries).
+constexpr char kEnrichFailsafeMsg[] = "Still looking up this flight...";
 constexpr char kNoApisEnabled[] = "No APIs Enabled";
 constexpr char kAirlineUnknown[] = "Airline unknown";
 constexpr char kRouteUnknown[] = "Route unknown";
