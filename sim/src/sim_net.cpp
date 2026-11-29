@@ -117,12 +117,14 @@ double simNowS() { return static_cast<double>(millis()) / 1000.0; }
 
 // ---------------------------------------------------------------------------
 // Fake aircraft (TEMPORARY test aid for the notable-aircraft alarm; sim only):
-//   --fake-plane SEC:TYPE:CALLSIGN:REG[:MIL[:BEARING[:MILES[:HEADING[:KNOTS[:HEX[:SQUAWK]]]]]]]
+//   --fake-plane SEC:TYPE:CALLSIGN:REG[:MIL[:BEARING[:MILES[:HEADING[:KNOTS[:HEX[:SQUAWK[:TURN]]]]]]]]
 // From SEC seconds on, every adsb.fi response gets one extra aircraft that starts
 // MILES (default 15) from home on BEARING (default 270, i.e. west of home) and flies
 // HEADING (default 90) at KNOTS (default 240), offset 1 mi to the right of a direct
 // line, at 6500 ft. MIL=1 sets dbFlags military. SQUAWK (default 4512) can be 7700 to
-// test the emergency alert. Repeat the flag for more planes.
+// test the emergency alert. TURN (degrees per second, default 0; negative = left)
+// makes it fly a steady circle, so its heading changes over time. Repeat the flag for
+// more planes.
 // Example: --fake-plane 5:P3:NOAA42:N42RF
 // ---------------------------------------------------------------------------
 namespace {
@@ -134,6 +136,7 @@ struct FakePlane {
   char reg[16] = "";
   int mil = 0;
   double bearing = 270, miles = 15, heading = 90, knots = 240;
+  double turn_dps = 0;
   char hex[8] = "";
   char squawk[8] = "4512";
 };
@@ -171,6 +174,7 @@ const std::vector<FakePlane>& fakePlanes() {
       if (f.size() > 10 && !f[10].empty()) {
         snprintf(p.squawk, sizeof(p.squawk), "%s", f[10].c_str());
       }
+      if (f.size() > 11) p.turn_dps = atof(f[11].c_str());
       printf("[sim] fake plane %s %s %s from %.0f s: %.0f mi at %.0f deg, hdg %.0f, %.0f kt\n",
              p.type, p.callsign, p.reg, p.at_s, p.miles, p.bearing, p.heading, p.knots);
       out.push_back(p);
@@ -193,12 +197,25 @@ void injectFakePlanes(const std::string& url, std::vector<uint8_t>* body) {
   std::string extra;
   for (const FakePlane& p : planes) {
     if (now < p.at_s) continue;
-    const double flown_mi = p.knots * 1.15078 * (now - p.at_s) / 3600.0;
+    const double t = now - p.at_s;
+    const double speed_mi_s = p.knots * 1.15078 / 3600.0;
     // Start point, nudged 1 mi to the right of the heading so it passes near, not over.
     double e = p.miles * sin(p.bearing * kDeg) + cos(p.heading * kDeg) * 1.0;
     double n = p.miles * cos(p.bearing * kDeg) - sin(p.heading * kDeg) * 1.0;
-    e += flown_mi * sin(p.heading * kDeg);
-    n += flown_mi * cos(p.heading * kDeg);
+    double hdg = p.heading;
+    if (fabs(p.turn_dps) < 1e-6) {
+      e += speed_mi_s * t * sin(p.heading * kDeg);
+      n += speed_mi_s * t * cos(p.heading * kDeg);
+    } else {
+      // Steady turn: heading h0 + w t, radius v / w.
+      const double w = p.turn_dps * kDeg;
+      const double r = speed_mi_s / w;
+      const double h0 = p.heading * kDeg;
+      e += r * (cos(h0) - cos(h0 + w * t));
+      n += r * (sin(h0 + w * t) - sin(h0));
+      hdg = fmod(p.heading + p.turn_dps * t, 360.0);
+      if (hdg < 0) hdg += 360.0;
+    }
     const double lat = home_lat + n / 69.0;
     const double lon = home_lon + e / (69.0 * cos(home_lat * kDeg));
     char obj[512];
@@ -207,8 +224,8 @@ void injectFakePlanes(const std::string& url, std::vector<uint8_t>* body) {
              "\"alt_baro\":6500,\"gs\":%.1f,\"track\":%.1f,\"true_heading\":%.1f,"
              "\"category\":\"A5\",\"squawk\":\"%s\",\"lat\":%.6f,\"lon\":%.6f,"
              "\"baro_rate\":0},",
-             p.hex, p.callsign, p.reg, p.type, p.mil ? 1 : 0, p.knots, p.heading, p.heading,
-             p.squawk, lat, lon);
+             p.hex, p.callsign, p.reg, p.type, p.mil ? 1 : 0, p.knots, hdg, hdg, p.squawk, lat,
+             lon);
     extra += obj;
   }
   if (extra.empty()) return;

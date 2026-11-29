@@ -33,6 +33,9 @@
 #include "ui/overhead_sign.h"
 #endif
 #include "ui/plane_motion.h"
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+#include "ui/plane_trails.h"
+#endif
 #include "ui/radar_accent.h"
 #include "ui/radar_scale.h"
 #include "ui/radar_theme.h"
@@ -462,6 +465,10 @@ struct PlaneView {
   int32_t dist_sq = 0;
   float disp_track = 0.0f;
   int8_t motion_slot = -1;   ///< plane_motion slot when gliding, else -1
+  int8_t trail_slot = -1;    ///< plane_trails slot (4C), else -1
+  /** Where it is drawn, east / north km from the map center (trails, 4C). */
+  float east_km = 0.0f;
+  float north_km = 0.0f;
   uint16_t base_color = 0;
   label_layout::Box tag_box{};  ///< empty when no tag is drawn
   TagText text;
@@ -1377,6 +1384,10 @@ void setTagExtent(PlaneView& v) {
   v.tag_ext = e;
 }
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+void buildPlaneVectors(uint32_t now_ms, bool reuse);
+#endif
+
 /**
  * Rebuild the per-plane views and place every visible tag as a set. Runs once per
  * ADS-B poll and on full rebuilds; region rebuilds (alert pulse, banner, toast)
@@ -1448,6 +1459,8 @@ void refreshPlaneViews() {
     v.in_range = inside;
     v.beyond = !inside;
     v.motion_slot = static_cast<int8_t>(motion_slot);
+    v.east_km = dx_km;
+    v.north_km = dy_km;
     planeScreenPos(dx_km, dy_km, inside, px_per_km, rim_r, &v.x, &v.y);
     if (inside) {
       ++visible;
@@ -1540,6 +1553,9 @@ void refreshPlaneViews() {
 
   sortOrderFarFirst(s_dot_order, s_dot_order_count);
   sortOrderFarFirst(s_sym_order, s_sym_order_count);
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  buildPlaneVectors(now_ms, false);
+#endif
   s_views_sig = viewsSignature();
   s_views_valid = true;
 }
@@ -1566,6 +1582,8 @@ bool animatePlaneViews(uint32_t now_ms) {
       continue;
     }
     const plane_motion::Pose pose = plane_motion::poseAt(v.motion_slot, now_ms);
+    v.east_km = pose.east_km;
+    v.north_km = pose.north_km;
     int16_t x = 0;
     int16_t y = 0;
     planeScreenPos(pose.east_km, pose.north_km, v.in_range, px_per_km, rim_r, &x, &y);
@@ -1587,6 +1605,9 @@ bool animatePlaneViews(uint32_t now_ms) {
       changed = true;
     }
   }
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  buildPlaneVectors(now_ms, true);
+#endif
   return changed;
 }
 
@@ -2387,8 +2408,9 @@ void paintClippedItem(const IntRect& bounds, DrawFn&& draw) {
 // --- Plane parts and their bounds ----------------------------------------------------
 // Bounds contract. A plane is drawn as separate parts, each by its own paint call
 // (paintClippedItem() / paintItem()) with its own rect from the functions below: the
-// symbol (icon, drop shadow, military brackets) or the rim icon, and the tag (halo and
-// text). Every pixel a part's draw code can change must lie inside its rect, for the
+// symbol (icon, drop shadow, military brackets) or the rim icon, the tag (halo and
+// text), and on the 4C the pieces of its trail and heading line (they keep their own
+// diff: see "Heading lines and trails"). Every pixel a part's draw code can change must lie inside its rect, for the
 // view as it is drawn: region rebuilds clip each part by its rect, and the glide and
 // poll diffs repaint a changed plane through its parts' old and new rects
 // (planeDirtyRects()), so a pixel drawn outside them stays behind on the panel as a
@@ -2455,6 +2477,527 @@ IntRect tagBounds(const PlaneView& v) {
                  v.tag_box.h + 2 * pad);
 }
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+// --- Heading lines and trails (4C) ---------------------------------------------------
+// Two more plane parts, under every symbol and tag (Look > Heading lines, Trails):
+//  - Heading line: a faint line ahead of a moving plane's nose, as far as it flies in
+//    about a minute (kHeadingLeadS), from kHeadingMinPx to kHeadingMaxPx past the nose.
+//  - Trail: the plane's last positions (ui/plane_trails), as a thin line that fades
+//    toward its oldest end. Its newest segment runs from the last point to where the
+//    plane is drawn now.
+// Both are strokes (drawStroke()): butt-ended, anti-aliased, the plane's base colour at
+// a set opacity, cut in pieces of at most kPiecePx so a diagonal does not get a big
+// dirty box. Every piece is an item of its own with its exact rect (strokeRect()).
+//
+// The geometry as drawn is kept per view in s_vec_cur (1/8 px fixed point, so it
+// compares exactly), and as on the panel in s_vec_prev; the diff
+// (addChangedVectorBounds()) repaints only the pieces that changed. A trail segment
+// keeps its pixels until a point is added or dropped next to it or its fade steps
+// (kTrailLevels steps over the whole history), so a gliding plane repaints its newest
+// segment and its heading line, not its whole trail.
+
+constexpr float kVecQ = 8.0f;  ///< fixed point: 1/8 px
+constexpr size_t kTrailPts = plane_trails::kMaxPoints;
+constexpr int kTrailLevels = 8;
+constexpr float kTrailHalfW = 0.8f;
+constexpr float kHeadingHalfW = 0.7f;
+constexpr uint32_t kTrailAlphaMax = 215;
+constexpr float kHeadingAlpha = 170.0f;
+constexpr float kHeadingAlphaTip = 40.0f;
+constexpr float kPiecePx = 16.0f;
+constexpr float kHeadingLeadS = 60.0f;
+/** Heading line length past the nose, in panel px. */
+constexpr float kHeadingMinPx = 10.0f;
+constexpr float kHeadingMaxPx = 60.0f;
+/** A new trail point once the plane is this far from the last one (panel px). */
+constexpr float kTrailStepPx = 24.0f;
+
+/** What one plane's heading line and trail look like as drawn. */
+struct PlaneVectors {
+  uint32_t key = 0;  ///< label key; 0 = nothing drawn
+  uint16_t color = 0;
+  bool heading = false;
+  int16_t h[4] = {};  ///< heading line: nose x, y, tip x, y (1/8 px)
+  uint8_t n = 0;      ///< trail points; with any, the newest segment ends at (cx, cy)
+  uint32_t seq0 = 0;  ///< plane_trails seq of point 0
+  int16_t cx = 0;     ///< plane center (whole px)
+  int16_t cy = 0;
+  IntRect trail_box;  ///< every trail piece's rect lies inside it
+  int16_t tx[kTrailPts] = {};
+  int16_t ty[kTrailPts] = {};
+};
+
+using VectorArray = PlaneVectors[services::adsb::kMaxAircraft];
+/** Per view (same index as s_views). */
+FS_BIG_STATIC(VectorArray, s_vec_cur)
+#define s_vec_cur FS_BIG_STATIC_REF(s_vec_cur)
+/** As on the panel (saved with the markers, savePrevAircraftMarkers()). */
+FS_BIG_STATIC(VectorArray, s_vec_prev)
+#define s_vec_prev FS_BIG_STATIC_REF(s_vec_prev)
+size_t s_vec_prev_count = 0;
+bool s_vec_prev_used[services::adsb::kMaxAircraft] = {};
+
+/** One straight stroke: ends in px, half width, colour at an opacity (0..255) that
+ *  runs from alpha at the start to alpha_end at the end. */
+struct Stroke {
+  float x0;
+  float y0;
+  float x1;
+  float y1;
+  float hw;
+  uint16_t color;
+  float alpha;
+  float alpha_end;
+};
+
+/** Every pixel drawStroke() can change. Coverage reaches zero hw + 0.5 px across the
+ *  line and 0.5 px past each end, so hw + 1 all round holds it. */
+IntRect strokeRect(const Stroke& s) {
+  const float pad = s.hw + 1.0f;
+  const int x0 = static_cast<int>(floorf(std::min(s.x0, s.x1) - pad));
+  const int y0 = static_cast<int>(floorf(std::min(s.y0, s.y1) - pad));
+  const int x1 = static_cast<int>(ceilf(std::max(s.x0, s.x1) + pad));
+  const int y1 = static_cast<int>(ceilf(std::max(s.y0, s.y1) + pad));
+  return IntRect(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+}
+
+/** Anti-aliased stroke with butt ends into s_draw's framebuffer, through `clip` when
+ *  given. Pieces of one line meet without a seam: at a shared end each covers its half
+ *  of the pixel. False (nothing drawn) without a framebuffer. */
+bool drawStroke(const Stroke& s, const hardware::RowClip* clip) {
+  uint16_t* fb = s_draw->framebuffer();
+  if (fb == nullptr) {
+    return false;
+  }
+  const float dx = s.x1 - s.x0;
+  const float dy = s.y1 - s.y0;
+  const float len = sqrtf(dx * dx + dy * dy);
+  if (!(len > 1e-3f) || (s.alpha <= 0.0f && s.alpha_end <= 0.0f)) {
+    return true;
+  }
+  const int fw = s_draw->framebufferWidth();
+  const int fh = s_draw->framebufferHeight();
+  const IntRect r = strokeRect(s);
+  const int bx0 = std::max(0, r.x);
+  const int by0 = std::max(0, r.y);
+  const int bx1 = std::min(fw - 1, r.x + r.w - 1);
+  const int by1 = std::min(fh - 1, r.y + r.h - 1);
+  const float ux = dx / len;
+  const float uy = dy / len;
+  const float reach = s.hw + 0.5f;
+  const float alpha_per_px = (s.alpha_end - s.alpha) / len;
+  for (int y = by0; y <= by1; ++y) {
+    const float py = static_cast<float>(y) - s.y0;
+    // Columns (from x0) where |across| < reach and -0.5 < along < len + 0.5.
+    float lo = static_cast<float>(bx0) - s.x0;
+    float hi = static_cast<float>(bx1) - s.x0;
+    if (fabsf(uy) > 1e-4f) {
+      float a = (py * ux - reach) / uy;
+      float b = (py * ux + reach) / uy;
+      if (a > b) {
+        std::swap(a, b);
+      }
+      lo = std::max(lo, a);
+      hi = std::min(hi, b);
+    } else if (fabsf(py) >= reach) {
+      continue;
+    }
+    if (fabsf(ux) > 1e-4f) {
+      float a = (-0.5f - py * uy) / ux;
+      float b = (len + 0.5f - py * uy) / ux;
+      if (a > b) {
+        std::swap(a, b);
+      }
+      lo = std::max(lo, a);
+      hi = std::min(hi, b);
+    } else if (py * uy < -0.5f || py * uy > len + 0.5f) {
+      continue;
+    }
+    if (lo > hi) {
+      continue;
+    }
+    const int xa = std::max(bx0, static_cast<int>(floorf(s.x0 + lo)));
+    const int xb = std::min(bx1, static_cast<int>(ceilf(s.x0 + hi)));
+    uint16_t* row = fb + static_cast<size_t>(y) * static_cast<size_t>(fw);
+    hardware::forEachClipped(clip, y, xa, xb + 1, [&](int a, int b) {
+      for (int x = a; x < b; ++x) {
+        const float px = static_cast<float>(x) - s.x0;
+        const float u = px * ux + py * uy;
+        const float v = fabsf(px * uy - py * ux);
+        const float across = std::min(1.0f, reach - v);
+        const float along = std::min({1.0f, u + 0.5f, len + 0.5f - u});
+        if (across <= 0.0f || along <= 0.0f) {
+          continue;
+        }
+        const float alpha = s.alpha + alpha_per_px * std::min(std::max(u, 0.0f), len);
+        const uint32_t a8 = static_cast<uint32_t>(across * along * alpha + 0.5f);
+        if (a8 >= 8) {
+          row[x] = hardware::aa::blend565(s.color, row[x], a8);
+        }
+      }
+    });
+  }
+  return true;
+}
+
+/** fn(piece) for each piece of `s`, at most kPiecePx long, in order. */
+template <typename Fn>
+void forEachPiece(const Stroke& s, Fn&& fn) {
+  const float dx = s.x1 - s.x0;
+  const float dy = s.y1 - s.y0;
+  const float len = sqrtf(dx * dx + dy * dy);
+  const int n = std::max(1, static_cast<int>(ceilf(len / kPiecePx)));
+  for (int k = 0; k < n; ++k) {
+    const float t0 = static_cast<float>(k) / static_cast<float>(n);
+    const float t1 = static_cast<float>(k + 1) / static_cast<float>(n);
+    Stroke p = s;
+    p.x0 = s.x0 + dx * t0;
+    p.y0 = s.y0 + dy * t0;
+    p.alpha = s.alpha + (s.alpha_end - s.alpha) * t0;
+    if (k + 1 < n) {
+      p.x1 = s.x0 + dx * t1;
+      p.y1 = s.y0 + dy * t1;
+      p.alpha_end = s.alpha + (s.alpha_end - s.alpha) * t1;
+    }
+    fn(p);
+  }
+}
+
+/** Opacity of the trail segment `idx` segments back from the plane (0 = newest): in
+ *  kTrailLevels steps over the whole history, so a segment's fade steps a few times
+ *  while it ages, not on every new point. */
+uint32_t trailAlpha(int idx) {
+  const int level =
+      std::min(kTrailLevels - 1, idx * kTrailLevels / static_cast<int>(kTrailPts));
+  return kTrailAlphaMax * static_cast<uint32_t>(kTrailLevels - level) /
+         static_cast<uint32_t>(kTrailLevels);
+}
+
+/** A trail segment as drawn: ends in 1/8 px, its fade. */
+struct TrailSeg {
+  int16_t x0;
+  int16_t y0;
+  int16_t x1;
+  int16_t y1;
+  uint32_t alpha;
+
+  bool operator==(const TrailSeg& o) const {
+    return x0 == o.x0 && y0 == o.y0 && x1 == o.x1 && y1 == o.y1 && alpha == o.alpha;
+  }
+};
+
+/** Segment j of pv's trail, 0 = oldest; j = n - 1 is the newest (to the plane). */
+TrailSeg trailSeg(const PlaneVectors& pv, int j) {
+  const int n = pv.n;
+  TrailSeg s{pv.tx[j], pv.ty[j], 0, 0, trailAlpha(n - 1 - j)};
+  if (j == n - 1) {
+    s.x1 = static_cast<int16_t>(pv.cx * static_cast<int>(kVecQ));
+    s.y1 = static_cast<int16_t>(pv.cy * static_cast<int>(kVecQ));
+  } else {
+    s.x1 = pv.tx[j + 1];
+    s.y1 = pv.ty[j + 1];
+  }
+  return s;
+}
+
+Stroke trailStroke(const TrailSeg& t, uint16_t color) {
+  const float a = static_cast<float>(t.alpha);
+  return Stroke{t.x0 / kVecQ, t.y0 / kVecQ, t.x1 / kVecQ, t.y1 / kVecQ, kTrailHalfW, color, a, a};
+}
+
+/** Fades out toward its tip, so it reads as "ahead" and differs from a trail. */
+Stroke headingStroke(const PlaneVectors& pv) {
+  return Stroke{pv.h[0] / kVecQ, pv.h[1] / kVecQ, pv.h[2] / kVecQ, pv.h[3] / kVecQ,
+                kHeadingHalfW, pv.color, kHeadingAlpha, kHeadingAlphaTip};
+}
+
+int16_t toVecQ(float px) { return static_cast<int16_t>(lroundf(px * kVecQ)); }
+
+bool headingLinesOn() { return ui::look::enabled(ui::look::Feature::HeadingLines); }
+bool trailsOn() { return ui::look::enabled(ui::look::Feature::Trails); }
+
+/** What trail points belong to: the map center and the range (a new range starts the
+ *  trails over). */
+uint32_t trailFrameSignature() {
+  const float label_km = radar::scaleActive().label_km;
+  uint32_t h = motionFrameSignature();
+  const uint8_t* b = reinterpret_cast<const uint8_t*>(&label_km);
+  for (size_t i = 0; i < sizeof(label_km); ++i) {
+    h = (h ^ b[i]) * 16777619u;
+  }
+  return h;
+}
+
+/**
+ * s_vec_cur from the views as they are now: feeds each plane's drawn position to its
+ * trail (which adds a point when one is due), then works out the heading line and the
+ * trail in screen px. `reuse` (glide frames: same views, scale and facing): trail
+ * points already projected last time are copied, not projected again.
+ */
+void buildPlaneVectors(uint32_t now_ms, bool reuse) {
+  const bool heading_on = headingLinesOn();
+  const bool trails_on = trailsOn();
+  const services::adsb::Aircraft* planes = services::adsb::aircraftList();
+  const float px_per_km =
+      static_cast<float>(radar::kGridOuterRadius) / radar::scaleActive().label_km;
+  if (trails_on && !reuse) {
+    plane_trails::beginPass(trailFrameSignature());
+  }
+  for (size_t i = 0; i < s_view_count; ++i) {
+    PlaneView& v = s_views[i];
+    PlaneVectors& pv = s_vec_cur[i];
+    if (planes == nullptr || (!heading_on && !trails_on)) {
+      pv.key = 0;
+      pv.n = 0;
+      pv.heading = false;
+      continue;
+    }
+    const services::adsb::Aircraft& p = planes[v.index];
+    const uint32_t key = s_aircraft_label_keys[v.index];
+    const bool moving = mayGlide(p) && std::isfinite(p.gs_knots) &&
+                        p.gs_knots >= plane_motion::kMinGlideKnots;
+    // What the projected points were made for, before pv is rewritten.
+    const bool can_reuse = reuse && pv.key == key && v.in_range;
+    const uint32_t old_seq0 = pv.seq0;
+    const uint8_t old_n = pv.n;
+    pv.key = v.in_range ? key : 0;
+    pv.color = v.base_color;
+    pv.cx = v.x;
+    pv.cy = v.y;
+    pv.heading = false;
+    pv.n = 0;
+
+    if (trails_on) {
+      const int slot =
+          plane_trails::update(v.trail_slot, key, v.east_km, v.north_km, v.in_range && moving,
+                               kTrailStepPx / px_per_km, now_ms);
+      v.trail_slot = static_cast<int8_t>(slot);
+      const size_t n = v.in_range ? plane_trails::pointCount(slot) : 0;
+      if (n > 0) {
+        const uint32_t seq0 = plane_trails::point(slot, 0).seq;
+        int min_x = pv.cx * static_cast<int>(kVecQ);
+        int max_x = min_x;
+        int min_y = pv.cy * static_cast<int>(kVecQ);
+        int max_y = min_y;
+        for (size_t j = 0; j < n; ++j) {
+          const uint32_t seq = seq0 + static_cast<uint32_t>(j);
+          // Points only ever go at the old end, so the copy reads at or after j.
+          if (can_reuse && seq >= old_seq0 && seq - old_seq0 < old_n) {
+            const size_t from = seq - old_seq0;
+            pv.tx[j] = pv.tx[from];
+            pv.ty[j] = pv.ty[from];
+          } else {
+            const plane_trails::Point pt = plane_trails::point(slot, j);
+            float ex = 0.0f;
+            float ny = 0.0f;
+            rotateEastNorthForFacing(pt.east_km, pt.north_km, &ex, &ny);
+            pv.tx[j] = toVecQ(static_cast<float>(radar::kCenterX) + ex * px_per_km);
+            pv.ty[j] = toVecQ(static_cast<float>(radar::kCenterY) - ny * px_per_km);
+          }
+          min_x = std::min<int>(min_x, pv.tx[j]);
+          max_x = std::max<int>(max_x, pv.tx[j]);
+          min_y = std::min<int>(min_y, pv.ty[j]);
+          max_y = std::max<int>(max_y, pv.ty[j]);
+        }
+        pv.n = static_cast<uint8_t>(n);
+        pv.seq0 = seq0;
+        pv.trail_box = strokeRect(Stroke{min_x / kVecQ, min_y / kVecQ, max_x / kVecQ,
+                                         max_y / kVecQ, kTrailHalfW, 0, 0.0f, 0.0f});
+      }
+    }
+
+    if (heading_on && v.in_range && moving) {
+      const float lead_px =
+          p.gs_knots * (radar::kNauticalMileKm / 3600.0f) * kHeadingLeadS * px_per_km;
+      // From just inside the nose (the icon covers the start) to where the plane will
+      // be, but always a little past the nose and never far across the scope.
+      const float r0 = static_cast<float>(aircraftSymbolHalfPx()) * 0.75f;
+      const float r1 = std::min(std::max(lead_px, r0 + kHeadingMinPx), r0 + kHeadingMaxPx);
+      const float rad = v.disp_track * 0.01745329252f;
+      const float sx = sinf(rad);
+      const float sy = -cosf(rad);
+      pv.h[0] = toVecQ(static_cast<float>(v.x) + sx * r0);
+      pv.h[1] = toVecQ(static_cast<float>(v.y) + sy * r0);
+      pv.h[2] = toVecQ(static_cast<float>(v.x) + sx * r1);
+      pv.h[3] = toVecQ(static_cast<float>(v.y) + sy * r1);
+      pv.heading = true;
+    }
+  }
+  if (trails_on && !reuse) {
+    plane_trails::endPass(now_ms);
+  }
+}
+
+/** Trails of every plane on the grid, then their heading lines: under every symbol. */
+void drawPlaneVectors() {
+  for (size_t d = 0; d < s_sym_order_count; ++d) {
+    const PlaneVectors& pv = s_vec_cur[s_sym_order[d]];
+    if (pv.key == 0 || pv.n == 0) {
+      continue;
+    }
+    if (s_paint_region != nullptr && !regionTouches(*s_paint_region, pv.trail_box)) {
+      continue;
+    }
+    // Region rebuilds: skip runs of kGroup segments whose box misses the region (a
+    // trail can loop across the scope; most of it is usually nowhere near the
+    // region), before testing each piece.
+    constexpr int kGroup = 8;
+    for (int j0 = 0; j0 < pv.n; j0 += kGroup) {
+      const int j1 = std::min<int>(j0 + kGroup, pv.n);  // segments [j0, j1)
+      if (s_paint_region != nullptr) {
+        int x0 = pv.tx[j0];
+        int x1 = x0;
+        int y0 = pv.ty[j0];
+        int y1 = y0;
+        auto grow = [&](int x, int y) {
+          x0 = std::min(x0, x);
+          x1 = std::max(x1, x);
+          y0 = std::min(y0, y);
+          y1 = std::max(y1, y);
+        };
+        for (int j = j0 + 1; j < j1; ++j) {
+          grow(pv.tx[j], pv.ty[j]);
+        }
+        if (j1 < pv.n) {
+          grow(pv.tx[j1], pv.ty[j1]);
+        } else {
+          grow(pv.cx * static_cast<int>(kVecQ), pv.cy * static_cast<int>(kVecQ));
+        }
+        const IntRect box = strokeRect(
+            Stroke{x0 / kVecQ, y0 / kVecQ, x1 / kVecQ, y1 / kVecQ, kTrailHalfW, 0, 0.0f, 0.0f});
+        if (!regionTouches(*s_paint_region, box)) {
+          continue;
+        }
+      }
+      for (int j = j0; j < j1; ++j) {
+        forEachPiece(trailStroke(trailSeg(pv, j), pv.color), [&](const Stroke& piece) {
+          paintClippedItem(strokeRect(piece), [&](const hardware::RowClip* clip) {
+            return drawStroke(piece, clip);
+          });
+        });
+      }
+    }
+  }
+  for (size_t d = 0; d < s_sym_order_count; ++d) {
+    const PlaneVectors& pv = s_vec_cur[s_sym_order[d]];
+    if (pv.key == 0 || !pv.heading) {
+      continue;
+    }
+    const Stroke line = headingStroke(pv);
+    if (s_paint_region != nullptr && !regionTouches(*s_paint_region, strokeRect(line))) {
+      continue;
+    }
+    forEachPiece(line, [&](const Stroke& piece) {
+      paintClippedItem(strokeRect(piece),
+                       [&](const hardware::RowClip* clip) { return drawStroke(piece, clip); });
+    });
+  }
+}
+
+void addStrokeRects(const Stroke& s, RegionList* out) {
+  forEachPiece(s, [&](const Stroke& piece) { regionAdd(out, strokeRect(piece)); });
+}
+
+/** Every piece of pv, for a plane that came or went. */
+void addAllVectorRects(const PlaneVectors& pv, RegionList* out) {
+  if (pv.heading) {
+    addStrokeRects(headingStroke(pv), out);
+  }
+  for (int j = 0; j < pv.n; ++j) {
+    addStrokeRects(trailStroke(trailSeg(pv, j), pv.color), out);
+  }
+}
+
+/** One plane as on the panel (p) and now (c): add the pieces that differ. True when
+ *  any did. */
+bool addVectorChange(const PlaneVectors& p, const PlaneVectors& c, RegionList* out) {
+  if (p.color != c.color) {
+    addAllVectorRects(p, out);
+    addAllVectorRects(c, out);
+    return true;
+  }
+  bool changed = false;
+  if (p.heading != c.heading || (c.heading && memcmp(p.h, c.h, sizeof(c.h)) != 0)) {
+    changed = true;
+    if (p.heading) {
+      addStrokeRects(headingStroke(p), out);
+    }
+    if (c.heading) {
+      addStrokeRects(headingStroke(c), out);
+    }
+  }
+  // Trail segments match by the seq of their older point; the newest (to the plane)
+  // matches the newest.
+  uint64_t prev_same = 0;  // bit j: p's segment j is drawn unchanged now
+  for (int j = 0; j < c.n; ++j) {
+    int pj = -1;
+    if (j == c.n - 1) {
+      pj = p.n > 0 ? p.n - 1 : -1;
+    } else {
+      const int64_t k = static_cast<int64_t>(c.seq0) + j - static_cast<int64_t>(p.seq0);
+      pj = (k >= 0 && k < p.n - 1) ? static_cast<int>(k) : -1;
+    }
+    const TrailSeg cs = trailSeg(c, j);
+    if (pj >= 0 && trailSeg(p, pj) == cs) {
+      prev_same |= uint64_t{1} << pj;
+      continue;
+    }
+    addStrokeRects(trailStroke(cs, c.color), out);
+    changed = true;
+  }
+  for (int j = 0; j < p.n; ++j) {
+    if ((prev_same & (uint64_t{1} << j)) == 0) {
+      addStrokeRects(trailStroke(trailSeg(p, j), p.color), out);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/** Heading lines and trail segments that changed since the panel was last brought up
+ *  to date (s_vec_prev), old and new. True when there were any. */
+bool addChangedVectorBounds(RegionList* out) {
+  bool any = false;
+  memset(s_vec_prev_used, 0, sizeof(s_vec_prev_used));
+  for (size_t c = 0; c < s_view_count; ++c) {
+    const PlaneVectors& cur = s_vec_cur[c];
+    if (cur.key == 0) {
+      continue;
+    }
+    int prev_i = -1;
+    if (c < s_vec_prev_count && !s_vec_prev_used[c] && s_vec_prev[c].key == cur.key) {
+      prev_i = static_cast<int>(c);
+    }
+    for (size_t p = 0; prev_i < 0 && p < s_vec_prev_count; ++p) {
+      if (!s_vec_prev_used[p] && s_vec_prev[p].key == cur.key) {
+        prev_i = static_cast<int>(p);
+      }
+    }
+    if (prev_i < 0) {
+      addAllVectorRects(cur, out);
+      any = any || cur.heading || cur.n > 0;
+      continue;
+    }
+    s_vec_prev_used[prev_i] = true;
+    any = addVectorChange(s_vec_prev[prev_i], cur, out) || any;
+  }
+  for (size_t p = 0; p < s_vec_prev_count; ++p) {
+    if (!s_vec_prev_used[p] && s_vec_prev[p].key != 0) {
+      addAllVectorRects(s_vec_prev[p], out);
+      any = any || s_vec_prev[p].heading || s_vec_prev[p].n > 0;
+    }
+  }
+  return any;
+}
+
+void saveVectorsAsDrawn() {
+  for (size_t i = 0; i < s_view_count; ++i) {
+    s_vec_prev[i] = s_vec_cur[i];
+  }
+  s_vec_prev_count = s_view_count;
+}
+#endif  // FLIGHTSCNR_BOARD_WAVESHARE_P4_4C
+
 uint16_t viewColor(const PlaneView& v, bool pulse_on) {
   if (!v.highlighted) {
     return v.base_color;
@@ -2507,6 +3050,9 @@ void drawAircraftLayer() {
     return;
   }
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  drawPlaneVectors();
+#endif
   for (size_t d = 0; d < s_dot_order_count; ++d) {
     const PlaneView& v = s_views[s_dot_order[d]];
     paintClippedItem(dotBounds(v), [&](const hardware::RowClip* clip) {
@@ -4183,6 +4729,9 @@ void addChangedMarkerBounds(const CachedAircraftMarker* current, size_t curr_cou
 void savePrevAircraftMarkers() {
   s_prev_aircraft_marker_count =
       collectAircraftMarkers(s_prev_aircraft_markers, services::adsb::kMaxAircraft);
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  saveVectorsAsDrawn();
+#endif
 }
 
 /**
@@ -4236,6 +4785,9 @@ void syncLookSwitches() {
   // Turned off and on again later, planes must start from their fixes, not glide in
   // from wherever they were drawn when it went off.
   plane_motion::reset();
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  plane_trails::reset();  // switched off and on again: start the trails afresh
+#endif
   s_basemap_bg_stale = true;
   s_dirty.full = true;
   s_content_base_valid = false;
@@ -4262,12 +4814,22 @@ bool glideTick(unsigned long now) {
     return false;
   }
   s_last_glide_ms = now;
-  if (!animatePlaneViews(static_cast<uint32_t>(now))) {
+  const bool moved = animatePlaneViews(static_cast<uint32_t>(now));
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // Heading lines move with their planes; a trail also changes when it gains or
+  // loses a point while its plane has not moved a whole pixel.
+  const bool vectors_changed = addChangedVectorBounds(&s_dirty);
+#else
+  const bool vectors_changed = false;
+#endif
+  if (!moved && !vectors_changed) {
     return false;
   }
-  const size_t curr_count =
-      collectAircraftMarkers(s_current_aircraft_markers, services::adsb::kMaxAircraft);
-  addChangedMarkerBounds(s_current_aircraft_markers, curr_count, &s_dirty);
+  if (moved) {
+    const size_t curr_count =
+        collectAircraftMarkers(s_current_aircraft_markers, services::adsb::kMaxAircraft);
+    addChangedMarkerBounds(s_current_aircraft_markers, curr_count, &s_dirty);
+  }
   return true;
 }
 
@@ -4461,6 +5023,9 @@ void radarDisplayDraw() {
   s_prev_spoke_count = 0;
   s_display_sweep_init = false;
   s_prev_aircraft_marker_count = 0;
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  s_vec_prev_count = 0;
+#endif
 
   if (rebuildBackgroundSprite() && ensureContentSprite()) {
     blitStatic();
@@ -4492,6 +5057,9 @@ void radarDisplayRefreshAircraft() {
                                                     services::adsb::kMaxAircraft);
   // Pending rects (banner, toast...) ride along with this rebuild.
   addChangedMarkerBounds(s_current_aircraft_markers, curr_count, &s_dirty);
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  addChangedVectorBounds(&s_dirty);
+#endif
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
   // Repaint the sign's band only when its text, logo or visibility changed.
   if (sign_changed) {
