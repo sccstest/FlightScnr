@@ -566,9 +566,13 @@ void addBlocked(label_layout::Geometry* geom, int x, int y, int w, int h) {
   if (geom->blocked_count >= label_layout::kMaxBlocked || w <= 0 || h <= 0) {
     return;
   }
-  geom->blocked[geom->blocked_count++] =
-      label_layout::Box{static_cast<int16_t>(x), static_cast<int16_t>(y),
-                        static_cast<int16_t>(w), static_cast<int16_t>(h)};
+  // Field by field: Box has default member initializers, so it is not an
+  // aggregate under the S3 toolchain's C++11 and `Box{x, y, w, h}` fails there.
+  label_layout::Box& box = geom->blocked[geom->blocked_count++];
+  box.x = static_cast<int16_t>(x);
+  box.y = static_cast<int16_t>(y);
+  box.w = static_cast<int16_t>(w);
+  box.h = static_cast<int16_t>(h);
 }
 
 label_layout::Geometry labelGeometry() {
