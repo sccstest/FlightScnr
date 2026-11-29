@@ -2799,7 +2799,11 @@ void loop() {
     delay(simLoopStallMs());
   }
 #endif
-  loopBody();
+  {
+    // Tear-free option (config::kPanelDoubleBuffer): one present per pass. No-op off.
+    PanelFrame frame(tft);
+    loopBody();
+  }
 
   // A new OTA image boots "pending verify" and the bootloader rolls it back on any
   // reset before it is confirmed. Waiting for the first adsb.fi fetch (or 30 min) let

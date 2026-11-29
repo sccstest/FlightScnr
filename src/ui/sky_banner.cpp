@@ -57,7 +57,8 @@ unsigned long s_detail_last_ms = 0;
 int64_t s_detail_last_sec = 0;
 
 UiTextStyle titleStyle() { return displayFontScale(); }
-UiTextStyle detailStyle() { return displayFontBody(); }
+// Tabular digits: the countdown in the detail line ticks every second without jiggling.
+UiTextStyle detailStyle() { return displayFontTabular(displayFontBody()); }
 
 uint16_t accentFor(PlaneGfx& g, EventKind k) {
   return k == EventKind::Iss ? g.color565(90, 200, 255) : g.color565(255, 150, 40);

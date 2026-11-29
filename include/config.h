@@ -349,6 +349,24 @@ constexpr uint8_t kCoreUi = 1;
 constexpr uint16_t kColorBlack = 0x0000;
 constexpr uint16_t kTextOnBlack = 0xFFFF;
 
+#ifndef FLIGHTSCNR_PANEL_DOUBLE_BUFFER
+#define FLIGHTSCNR_PANEL_DOUBLE_BUFFER 0
+#endif
+/**
+ * P4 only: tear-free panel output. Two DPI framebuffers (one more ~1 MB in PSRAM):
+ * everything draws into the hidden one, which is shown at the next vsync once per
+ * loop() pass (or after each draw outside loop(), e.g. the setup screens); the rows
+ * that changed are then copied to the other buffer so both stay the same.
+ *
+ * OFF until tested on the board. To test: build with
+ *   -D FLIGHTSCNR_PANEL_DOUBLE_BUFFER=1   (platformio.ini [p4] build_flags)
+ * flash, and check: the boot log says "DSI: double buffer on"; the radar sweep and a
+ * pinch zoom show no diagonal tear line; the loop time in [diag] stays near 2 ms when
+ * idle (each pass with drawing waits for one vsync, ~16 ms); setup screens and the
+ * Wi-Fi reset countdown still animate. The simulator can run it too (same flag).
+ */
+constexpr bool kPanelDoubleBuffer = FLIGHTSCNR_PANEL_DOUBLE_BUFFER != 0;
+
 }  // namespace config
 
 // --- Network resilience (owned by the network code; appended here on purpose) ---

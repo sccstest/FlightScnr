@@ -1,16 +1,26 @@
 #include "ui/boot_screens.h"
 
+#include <Arduino.h>
+
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 
 #include "config.h"
+#include "hardware/aa_raster.h"
 #include "hardware/display.h"
 #include "hardware/display_font.h"
 #include "services/device_identity.h"
 #include "ui/qr_draw.h"
 #include "ui/ui_scale.h"
+
+// Setup / connecting screens. On the 4C they share the flight detail page's look:
+// deep slate-teal background, white headline, soft and muted secondary lines, the
+// amber accent for icons and step numbers (lightness contrast, not hue, carries the
+// meaning: the owner is red-green colour blind). Pages are composed in RAM
+// (beginOffscreen) so circles, rings and check marks come out anti-aliased and each
+// page lands in one piece. The S3 AMOLED boards keep a black background.
 
 namespace {
 
@@ -18,53 +28,150 @@ constexpr int kLineGap = ui::sc(10);
 const int kCenterX = config::kDisplayWidth / 2;
 const int kCenterY = config::kDisplayHeight / 2;
 
+// --- Palette -----------------------------------------------------------------------
+
+uint16_t pageBg() {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  return tft.color565(16, 44, 52);
+#else
+  return config::kColorBlack;
+#endif
+}
+uint16_t pageFg() { return tft.color565(255, 255, 255); }
+uint16_t pageSoft() { return tft.color565(206, 224, 228); }
+uint16_t pageMuted() { return tft.color565(138, 176, 184); }
+uint16_t pageAccent() { return tft.color565(255, 204, 64); }
+/** Sonar guide rings: a quiet step lighter than the page. */
+uint16_t pageGuide() {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  return tft.color565(44, 84, 94);
+#else
+  return tft.color565(0, 100, 0);
+#endif
+}
+
+// --- Page helpers ------------------------------------------------------------------
+
+/** Start a full page: RAM compose where it helps (4C, CO5300), then the background. */
+void beginPage() {
+  tft.beginOffscreen();
+  tft.fillScreen(pageBg());
+}
+
+void endPage() {
+  tft.setTextDatum(TextDatum::TopLeft);
+  tft.endOffscreen();
+}
+
+enum class Icon : uint8_t { None, Check, Alert, Wifi };
+
+/** Small round badge with a glyph (check mark, "!" or Wi-Fi), `d` pixels across. */
+void drawIcon(Icon icon, int cx, int cy, int d) {
+  if (icon == Icon::None) {
+    return;
+  }
+  const int r = d / 2;
+  const uint16_t accent = pageAccent();
+  const int ring = ui::sc(3) > 2 ? ui::sc(3) : 2;
+  tft.fillArc(cx, cy, r, r - ring, 0.0f, 360.0f, accent);
+  const float stroke = static_cast<float>(ring) * 0.55f;
+  switch (icon) {
+    case Icon::Check: {
+      const int s = r / 2;
+      tft.drawWideLine(cx - s, cy, cx - s / 3, cy + s * 2 / 3, stroke, accent);
+      tft.drawWideLine(cx - s / 3, cy + s * 2 / 3, cx + s, cy - s / 2, stroke, accent);
+      tft.fillCircle(cx - s / 3, cy + s * 2 / 3, static_cast<int>(stroke), accent);
+      break;
+    }
+    case Icon::Alert: {
+      const int bar_h = r * 9 / 10;
+      const int bar_w = ring + 1;
+      tft.fillRect(cx - bar_w / 2, cy - bar_h * 2 / 3, bar_w, bar_h, accent);
+      tft.fillCircle(cx, cy + r * 5 / 10, (bar_w + 1) / 2, accent);
+      break;
+    }
+    case Icon::Wifi: {
+      // Three arcs over a dot, opening upwards (Arduino_GFX angles: 270 = 12 o'clock).
+      const int base = cy + r / 3;
+      tft.fillCircle(cx, base, ring, accent);
+      for (int i = 1; i <= 2; ++i) {
+        const int ro = ring + i * (r * 3 / 10);
+        tft.fillArc(cx, base, ro, ro - ring, 225.0f, 315.0f, accent);
+      }
+      break;
+    }
+    case Icon::None:
+      break;
+  }
+}
+
+struct Line {
+  const char* text;
+  UiTextStyle style;
+  uint16_t color;
+  int gap_after;  ///< space below this line (px); -1 = kLineGap
+};
+
+int lineGap(const Line& l) { return l.gap_after >= 0 ? l.gap_after : kLineGap; }
+
+/** Icon (optional) and lines, centered as one block on the page. */
+void drawStack(Icon icon, const Line* lines, size_t count) {
+  const int icon_d = icon != Icon::None ? ui::sc(40) : 0;
+  const int icon_gap = icon != Icon::None ? ui::sc(14) : 0;
+  int total_h = icon_d + icon_gap;
+  for (size_t i = 0; i < count; ++i) {
+    total_h += displayFontHeight(tft, lines[i].style);
+    if (i + 1 < count) {
+      total_h += lineGap(lines[i]);
+    }
+  }
+  int y = kCenterY - total_h / 2;
+  if (icon != Icon::None) {
+    drawIcon(icon, kCenterX, y + icon_d / 2, icon_d);
+    y += icon_d + icon_gap;
+  }
+  tft.setTextDatum(TextDatum::MiddleCenter);
+  for (size_t i = 0; i < count; ++i) {
+    const int h = displayFontHeight(tft, lines[i].style);
+    displayFontApply(tft, lines[i].style);
+    tft.setTextColor(lines[i].color, pageBg());
+    tft.drawString(lines[i].text, kCenterX, y + h / 2);
+    y += h + lineGap(lines[i]);
+  }
+}
+
+// --- Connecting: sonar -------------------------------------------------------------
+
 constexpr int kSonarOuterRadius = ui::sc(186);
 constexpr int kSonarInnerRadius = ui::sc(118);
 constexpr int kSonarRingStepPx = ui::sc(6);
-constexpr uint16_t kSonarGuideColor = 0x0320;
 
 char s_connecting_ssid[33];
 char s_ssid_line[33];
 char s_portal_ip_alt[32];
-constexpr int kConnectingTextMaxWidthPx = ui::sc(358);
+constexpr int kConnectingTextMaxWidthPx = ui::sc(300);
+
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+// 4C: every pulse composes the whole page (a few ms in PSRAM), so the ping is a smooth,
+// fading ring that never leaves stair-steps or erase marks behind.
+constexpr bool kComposeSonar = true;
+#else
+// S3 panels: full-screen blits are slow over QSPI; keep drawing the ping in place.
+constexpr bool kComposeSonar = false;
+#endif
+/** One ping from the inner to the outer guide ring (time based, so it stays smooth). */
+constexpr unsigned long kPingPeriodMs = 1800;
+unsigned long s_ping_started_ms = 0;
+
 int s_ping_radius = kSonarInnerRadius;
 int s_ping_erase_radius = 0;
 bool s_connecting_text_drawn = false;
 bool s_sonar_guides_drawn = false;
 
-struct TextLine {
-  const char* text;
-  UiTextStyle style;
-};
-
-void drawTextBlock(uint16_t bg, uint16_t fg, const TextLine* lines, size_t count) {
-  tft.beginOffscreen();
-  tft.fillScreen(bg);
-  tft.setTextColor(fg, bg);
-  tft.setTextDatum(TextDatum::MiddleCenter);
-
-  int total_h = 0;
-  for (size_t i = 0; i < count; ++i) {
-    total_h += displayFontHeight(tft, lines[i].style);
-    if (i + 1 < count) {
-      total_h += kLineGap;
-    }
-  }
-
-  int y = (config::kDisplayHeight - total_h) / 2;
-  for (size_t i = 0; i < count; ++i) {
-    displayFontApply(tft, lines[i].style);
-    const int h = displayFontHeight(tft, lines[i].style);
-    tft.drawString(lines[i].text, kCenterX, y + h / 2);
-    y += h + kLineGap;
-  }
-  tft.endOffscreen();
-}
-
 void fitSsidLine() {
   strncpy(s_ssid_line, s_connecting_ssid, sizeof(s_ssid_line) - 1);
   s_ssid_line[sizeof(s_ssid_line) - 1] = '\0';
-  displayFontApply(tft, displayFontDetail());
+  displayFontApply(tft, displayFontBody());
   if (tft.textWidth(s_ssid_line) <= kConnectingTextMaxWidthPx) {
     return;
   }
@@ -80,33 +187,59 @@ void fitSsidLine() {
   s_ssid_line[sizeof(s_ssid_line) - 1] = '\0';
 }
 
+/** "Connecting to" over the network name, centered inside the sonar. */
+void drawConnectingLabel() {
+  const Line lines[] = {
+      {"Connecting to", displayFontDetail(), pageMuted(), ui::sc(6)},
+      {s_ssid_line, displayFontBody(), pageFg(), -1},
+  };
+  drawStack(Icon::None, lines, sizeof(lines) / sizeof(lines[0]));
+}
+
+/** Composed sonar frame: guides plus two pings half a period apart, each fading
+ *  (by lightness) as it grows from the inner to the outer ring. */
+void drawSonarFrame(unsigned long now_ms) {
+  const uint16_t bg = pageBg();
+  const uint16_t guide = pageGuide();
+  tft.drawCircle(kCenterX, kCenterY, kSonarOuterRadius, guide);
+  tft.drawCircle(kCenterX, kCenterY, kSonarInnerRadius, guide);
+  const int span = kSonarOuterRadius - kSonarInnerRadius;
+  const unsigned long t = (now_ms - s_ping_started_ms) % kPingPeriodMs;
+  for (int k = 0; k < 2; ++k) {
+    const unsigned long tk = (t + k * (kPingPeriodMs / 2)) % kPingPeriodMs;
+    const float phase = static_cast<float>(tk) / static_cast<float>(kPingPeriodMs);
+    const int r = kSonarInnerRadius + static_cast<int>(phase * static_cast<float>(span));
+    // Bright as it leaves the inner ring, gone by the outer one.
+    const uint32_t a = static_cast<uint32_t>((1.0f - phase) * 255.0f);
+    const uint16_t c = hardware::aa::blend565(pageSoft(), bg, a);
+    const int half = ui::sc(1) > 1 ? ui::sc(1) : 1;
+    tft.fillArc(kCenterX, kCenterY, r + half, r - half, 0.0f, 360.0f, c);
+  }
+}
+
+void composeConnectingPage() {
+  beginPage();
+  drawSonarFrame(millis());
+  drawConnectingLabel();
+  endPage();
+  s_connecting_text_drawn = true;
+  s_sonar_guides_drawn = true;
+}
+
+// Incremental path (S3): text once, guides on the panel, the ping drawn and erased in
+// place with hard edges (a smoothed edge would not erase by redrawing).
 void drawConnectingText() {
-  // Must use offscreen compose on CO5300 — direct 1-bit glyphs look 2x2 pixelated.
-  tft.beginOffscreen();
-  tft.fillScreen(config::kColorBlack);
-
-  tft.setTextDatum(TextDatum::MiddleCenter);
-  tft.setTextColor(config::kTextOnBlack, config::kColorBlack);
-
-  displayFontApply(tft, displayFontDetail());
-  const int detail_h = tft.fontHeight();
-  const int total_h = detail_h * 2 + kLineGap;
-  const int block_top = (config::kDisplayHeight - total_h) / 2;
-
-  int y = block_top;
-  tft.drawString("Connecting to", kCenterX, y + detail_h / 2);
-  y += detail_h + kLineGap;
-  tft.drawString(s_ssid_line, kCenterX, y + detail_h / 2);
-  tft.endOffscreen();
-
+  beginPage();
+  drawConnectingLabel();
+  endPage();
   s_connecting_text_drawn = true;
   // Circles are drawn on the panel after the blit; force guides/ping redo.
   s_sonar_guides_drawn = false;
 }
 
 void drawSonarGuides() {
-  tft.drawCircle(kCenterX, kCenterY, kSonarOuterRadius, kSonarGuideColor);
-  tft.drawCircle(kCenterX, kCenterY, kSonarInnerRadius, kSonarGuideColor);
+  tft.drawCircle(kCenterX, kCenterY, kSonarOuterRadius, pageGuide());
+  tft.drawCircle(kCenterX, kCenterY, kSonarInnerRadius, pageGuide());
   s_sonar_guides_drawn = true;
 }
 
@@ -114,17 +247,17 @@ void eraseSonarPing() {
   if (s_ping_erase_radius <= 0) {
     return;
   }
-  tft.drawCircle(kCenterX, kCenterY, s_ping_erase_radius, config::kColorBlack);
-  tft.drawCircle(kCenterX, kCenterY, s_ping_erase_radius - 1, config::kColorBlack);
+  tft.drawCircle(kCenterX, kCenterY, s_ping_erase_radius, pageBg());
+  tft.drawCircle(kCenterX, kCenterY, s_ping_erase_radius - 1, pageBg());
   s_ping_erase_radius = 0;
 }
 
 void drawSonarPing() {
   const int span = kSonarOuterRadius - kSonarInnerRadius;
   const int phase = s_ping_radius - kSonarInnerRadius;
-  const int fade = 96 + (159 * phase) / span;
-  const uint16_t color = tft.color565(0, static_cast<uint8_t>(fade), 0);
-  tft.drawCircle(kCenterX, kCenterY, s_ping_radius, color);
+  const uint32_t a = 255u - static_cast<uint32_t>((200 * phase) / span);
+  tft.drawCircle(kCenterX, kCenterY, s_ping_radius,
+                 hardware::aa::blend565(pageSoft(), pageBg(), a));
   s_ping_erase_radius = s_ping_radius;
 }
 
@@ -133,6 +266,30 @@ void advanceSonarPing() {
   if (s_ping_radius > kSonarOuterRadius) {
     s_ping_radius = kSonarInnerRadius;
   }
+}
+
+// --- Setup portal: numbered steps --------------------------------------------------
+
+/** "(n) text": an amber number badge, then the text, centered as a pair at cy. */
+void drawStep(int number, const char* text, int cy, UiTextStyle style, uint16_t color) {
+  displayFontApply(tft, style);
+  const int h = displayFontHeight(tft, style);
+  const int d = h + ui::sc(6);
+  const int gap = ui::sc(6);
+  const int text_w = tft.textWidth(text);
+  const int left = kCenterX - (d + gap + text_w) / 2;
+  tft.fillCircle(left + d / 2, cy, d / 2, pageAccent());
+  char num[4];
+  snprintf(num, sizeof(num), "%d", number);
+  displayFontApply(tft, displayFontDetail());
+  tft.setTextDatum(TextDatum::MiddleCenter);
+  tft.setTextColor(pageBg(), pageAccent());
+  tft.drawString(num, left + d / 2, cy);
+  displayFontApply(tft, style);
+  tft.setTextDatum(TextDatum::MiddleLeft);
+  tft.setTextColor(color, pageBg());
+  tft.drawString(text, left + d + gap, cy);
+  tft.setTextDatum(TextDatum::MiddleCenter);
 }
 
 }  // namespace
@@ -144,8 +301,13 @@ void bootScreenConnectingStart(const char* ssid) {
   fitSsidLine();
   s_ping_radius = kSonarInnerRadius;
   s_ping_erase_radius = 0;
+  s_ping_started_ms = millis();
   s_connecting_text_drawn = false;
   s_sonar_guides_drawn = false;
+  if (kComposeSonar) {
+    composeConnectingPage();
+    return;
+  }
   drawConnectingText();
   if (!s_sonar_guides_drawn) {
     drawSonarGuides();
@@ -154,6 +316,10 @@ void bootScreenConnectingStart(const char* ssid) {
 }
 
 void bootScreenConnectingPulse() {
+  if (kComposeSonar) {
+    composeConnectingPage();
+    return;
+  }
   if (!s_connecting_text_drawn) {
     drawConnectingText();
   }
@@ -169,7 +335,7 @@ void bootScreenShowPortalHint() {
   services::device_identity::init();
   const char* ssid = services::device_identity::portalApName();
   // Two numbered steps, so the setup address can't be mistaken for a second network.
-  snprintf(s_portal_ip_alt, sizeof(s_portal_ip_alt), "(or go to %s)", config::kPortalIp);
+  snprintf(s_portal_ip_alt, sizeof(s_portal_ip_alt), "or go to %s", config::kPortalIp);
 
   // Round panel: keep the whole stack inside a safe chord so the text lines at
   // the top and bottom are not cropped by the bezel.
@@ -184,11 +350,13 @@ void bootScreenShowPortalHint() {
 
   const UiTextStyle header_style = displayFontDetail();
   const UiTextStyle detail_style = displayFontDetail();
-  const int header_h = displayFontHeight(tft, header_style);
+  const UiTextStyle small_style = displayFontScale();
+  const int header_h = displayFontHeight(tft, header_style) + ui::sc(6);  // badge
   const int detail_h = displayFontHeight(tft, detail_style);
+  const int small_h = displayFontHeight(tft, small_style);
   constexpr int kGap = ui::sc(8);
   constexpr int kTight = ui::sc(3);
-  const int fixed_h = header_h + kGap + kGap + 3 * detail_h + 2 * kTight;
+  const int fixed_h = header_h + kGap + kGap + small_h + kGap + header_h + kTight + small_h;
 
   // Largest module size whose QR box (version 3 + quiet zone) fits the band.
   constexpr int kQrModules = 4 * 3 + 17 + 2 * 4;  // 37
@@ -209,52 +377,53 @@ void bootScreenShowPortalHint() {
   const int qr_box_px = kQrModules * module_px;
   const int total_h = fixed_h + qr_box_px;
   int y = kCenterY - total_h / 2;
+  (void)detail_h;
 
-  tft.beginOffscreen();
-  tft.fillScreen(config::kColorBlack);
-  tft.setTextColor(config::kTextOnBlack, config::kColorBlack);
+  beginPage();
   tft.setTextDatum(TextDatum::MiddleCenter);
 
-  displayFontApply(tft, header_style);
-  tft.drawString("1. Scan to join Wi-Fi", kCenterX, y + header_h / 2);
+  drawStep(1, "Scan to join Wi-Fi", y + header_h / 2, header_style, pageFg());
   y += header_h + kGap;
 
   const int qr_cy = y + qr_box_px / 2;
   if (!drawWifiJoinQr(kCenterX, qr_cy, module_px, ssid)) {
     displayFontApply(tft, displayFontBody());
+    tft.setTextColor(pageFg(), pageBg());
     tft.drawString(ssid, kCenterX, qr_cy);
   }
   y += qr_box_px + kGap;
 
-  displayFontApply(tft, detail_style);
-  const uint16_t dim = tft.color565(180, 200, 220);
-  tft.setTextColor(dim, config::kColorBlack);
-  tft.drawString(ssid, kCenterX, y + detail_h / 2);
-  y += detail_h + kTight;
-  tft.setTextColor(config::kTextOnBlack, config::kColorBlack);
-  tft.drawString("2. A setup page opens", kCenterX, y + detail_h / 2);
-  y += detail_h + kTight;
-  tft.setTextColor(dim, config::kColorBlack);
-  tft.drawString(s_portal_ip_alt, kCenterX, y + detail_h / 2);
-  tft.endOffscreen();
+  // The network name under the code, for joining by hand.
+  displayFontApply(tft, small_style);
+  tft.setTextColor(pageSoft(), pageBg());
+  tft.drawString(ssid, kCenterX, y + small_h / 2);
+  y += small_h + kGap;
+
+  drawStep(2, "A setup page opens", y + header_h / 2, header_style, pageFg());
+  y += header_h + kTight;
+  displayFontApply(tft, small_style);
+  tft.setTextColor(pageMuted(), pageBg());
+  tft.drawString(s_portal_ip_alt, kCenterX, y + small_h / 2);
+  endPage();
 }
 
 void bootScreenShowConnectFailed() {
-  const TextLine lines[] = {
-      {"Could not connect", displayFontTitle()},
-      {"Check Wi-Fi password", displayFontBody()},
-      {"and signal strength.", displayFontBody()},
+  const Line lines[] = {
+      {"Could not connect", displayFontTitle(), pageFg(), ui::sc(12)},
+      {"Check the Wi-Fi password", displayFontDetail(), pageSoft(), ui::sc(4)},
+      {"and signal strength.", displayFontDetail(), pageSoft(), ui::sc(14)},
 #if FLIGHTSCNR_HAS_KNOB_BUTTON
-      {"Hold knob 5 sec", displayFontBody()},
-      {"to reset Wi-Fi", displayFontBody()},
+      {"Hold knob 5 sec", displayFontDetail(), pageMuted(), ui::sc(4)},
+      {"to reset Wi-Fi", displayFontDetail(), pageMuted(), -1},
 #else
       // No knob button: the firmware keeps retrying, then reopens Wi-Fi setup.
-      {"Retrying; Wi-Fi setup", displayFontBody()},
-      {"reopens if it fails", displayFontBody()},
+      {"Retrying; Wi-Fi setup", displayFontDetail(), pageMuted(), ui::sc(4)},
+      {"reopens if it fails", displayFontDetail(), pageMuted(), -1},
 #endif
   };
-  drawTextBlock(config::kColorBlack, config::kTextOnBlack, lines,
-                sizeof(lines) / sizeof(lines[0]));
+  beginPage();
+  drawStack(Icon::Alert, lines, sizeof(lines) / sizeof(lines[0]));
+  endPage();
 }
 
 void bootScreenShowConnected(const char* ssid, const char* ip) {
@@ -266,23 +435,25 @@ void bootScreenShowConnected(const char* ssid, const char* ip) {
   snprintf(host, sizeof(host), "%s.local", services::device_identity::portalHostname());
   char url[40];
   snprintf(url, sizeof(url), "or http://%s", ip != nullptr ? ip : "");
-  const TextLine lines[] = {
-      {"Connected", displayFontTitle()},
-      {s_ssid_line, displayFontDetail()},
-      {"Phone settings:", displayFontDetail()},
-      {host, displayFontBody()},
-      {url, displayFontDetail()},
+  const Line lines[] = {
+      {"Connected", displayFontTitle(), pageFg(), ui::sc(6)},
+      {s_ssid_line, displayFontDetail(), pageSoft(), ui::sc(18)},
+      {"Phone settings", displayFontScale(), pageMuted(), ui::sc(4)},
+      {host, displayFontBody(), pageFg(), ui::sc(4)},
+      {url, displayFontDetail(), pageMuted(), -1},
   };
-  drawTextBlock(config::kColorBlack, config::kTextOnBlack, lines,
-                sizeof(lines) / sizeof(lines[0]));
+  beginPage();
+  drawStack(Icon::Check, lines, sizeof(lines) / sizeof(lines[0]));
+  endPage();
 }
 
 void bootScreenShowWifiCleared() {
-  const TextLine lines[] = {
-      {"Resetting Wi-Fi", displayFontTitle()},
+  const Line lines[] = {
+      {"Resetting Wi-Fi", displayFontTitle(), pageFg(), -1},
   };
-  drawTextBlock(config::kColorBlack, config::kTextOnBlack, lines,
-                sizeof(lines) / sizeof(lines[0]));
+  beginPage();
+  drawStack(Icon::Wifi, lines, sizeof(lines) / sizeof(lines[0]));
+  endPage();
 }
 
 namespace {
@@ -309,8 +480,6 @@ float wifiResetToGfxDeg(float deg_cw_from_top) {
   return a;
 }
 
-uint16_t wifiResetRingColor() { return tft.color565(26, 156, 60); }
-
 void drawWifiResetRingArc(float start_deg, float end_deg, uint16_t color) {
   if (end_deg <= start_deg + 0.05f) {
     return;
@@ -322,40 +491,30 @@ void drawWifiResetRingArc(float start_deg, float end_deg, uint16_t color) {
                 static_cast<int16_t>(kWifiResetRingInnerR), 0.0f, 360.0f, color);
     return;
   }
-
-  const float gs = wifiResetToGfxDeg(start_deg);
-  const float ge = wifiResetToGfxDeg(end_deg);
-  if (ge < gs) {
-    tft.fillArc(static_cast<int16_t>(kWifiResetCx), static_cast<int16_t>(kWifiResetCy),
-                static_cast<int16_t>(kWifiResetRingOuterR),
-                static_cast<int16_t>(kWifiResetRingInnerR), gs, 360.0f, color);
-    if (ge > 0.05f) {
-      tft.fillArc(static_cast<int16_t>(kWifiResetCx), static_cast<int16_t>(kWifiResetCy),
-                  static_cast<int16_t>(kWifiResetRingOuterR),
-                  static_cast<int16_t>(kWifiResetRingInnerR), 0.0f, ge, color);
-    }
-  } else {
-    tft.fillArc(static_cast<int16_t>(kWifiResetCx), static_cast<int16_t>(kWifiResetCy),
-                static_cast<int16_t>(kWifiResetRingOuterR),
-                static_cast<int16_t>(kWifiResetRingInnerR), gs, ge, color);
-  }
+  // One call even across 3 o'clock (fillArc wraps when end < start): a split there
+  // would leave a seam in the smoothed ring.
+  tft.fillArc(static_cast<int16_t>(kWifiResetCx), static_cast<int16_t>(kWifiResetCy),
+              static_cast<int16_t>(kWifiResetRingOuterR),
+              static_cast<int16_t>(kWifiResetRingInnerR), wifiResetToGfxDeg(start_deg),
+              wifiResetToGfxDeg(end_deg), color);
 }
 
 void paintWifiResetCountdown(int sec, int rem_deg) {
-  snprintf(s_wifi_reset_line, sizeof(s_wifi_reset_line), "Resetting Wi-Fi in %d", sec);
+  snprintf(s_wifi_reset_line, sizeof(s_wifi_reset_line), "%d", sec);
 
-  tft.beginOffscreen();
-  tft.fillScreen(config::kColorBlack);
-  tft.setTextColor(config::kTextOnBlack, config::kColorBlack);
-  tft.setTextDatum(TextDatum::MiddleCenter);
-
-  displayFontApply(tft, displayFontBody());
-  tft.drawString(s_wifi_reset_line, kWifiResetCx, kWifiResetCy);
-
+  beginPage();
+  // Faint full track, then the remaining time in the accent.
+  drawWifiResetRingArc(0.0f, 360.0f, pageGuide());
   if (rem_deg > 0) {
-    drawWifiResetRingArc(0.0f, static_cast<float>(rem_deg), wifiResetRingColor());
+    drawWifiResetRingArc(0.0f, static_cast<float>(rem_deg), pageAccent());
   }
-  tft.endOffscreen();
+  const Line lines[] = {
+      {"Resetting Wi-Fi in", displayFontDetail(), pageSoft(), ui::sc(8)},
+      {s_wifi_reset_line, displayFontTabular(displayFontClockAmPm()), pageFg(), ui::sc(8)},
+      {"Let go to cancel", displayFontScale(), pageMuted(), -1},
+  };
+  drawStack(Icon::None, lines, sizeof(lines) / sizeof(lines[0]));
+  endPage();
 }
 
 }  // namespace

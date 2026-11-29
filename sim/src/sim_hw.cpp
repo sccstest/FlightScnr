@@ -14,9 +14,13 @@
 #include "sim_state.h"
 
 struct SimLcdObj {
-  uint16_t* fb = nullptr;
+  uint16_t* fb = nullptr;  // the buffer on screen
+  uint16_t* fbs[2] = {nullptr, nullptr};
+  uint32_t num_fbs = 1;
   uint32_t w = 0;
   uint32_t h = 0;
+  esp_lcd_dpi_panel_general_cb_t on_frame_done = nullptr;
+  void* cb_ctx = nullptr;
 };
 
 extern "C" esp_err_t esp_lcd_new_dsi_bus(const esp_lcd_dsi_bus_config_t*,
@@ -38,15 +42,65 @@ extern "C" esp_err_t esp_lcd_new_panel_dpi(esp_lcd_dsi_bus_handle_t,
   auto* p = new SimLcdObj();
   p->w = cfg->video_timing.h_size;
   p->h = cfg->video_timing.v_size;
-  p->fb = static_cast<uint16_t*>(calloc(static_cast<size_t>(p->w) * p->h, sizeof(uint16_t)));
+  p->num_fbs = cfg->num_fbs >= 2 ? 2 : 1;
+  for (uint32_t i = 0; i < p->num_fbs; ++i) {
+    p->fbs[i] =
+        static_cast<uint16_t*>(calloc(static_cast<size_t>(p->w) * p->h, sizeof(uint16_t)));
+    if (p->fbs[i] == nullptr) return ESP_ERR_NO_MEM;
+  }
+  p->fb = p->fbs[0];
   *out = p;
-  return p->fb != nullptr ? ESP_OK : ESP_ERR_NO_MEM;
+  return ESP_OK;
+}
+
+extern "C" esp_err_t esp_lcd_dpi_panel_register_event_callbacks(
+    esp_lcd_panel_handle_t panel, const esp_lcd_dpi_panel_event_callbacks_t* cbs,
+    void* user_ctx) {
+  panel->on_frame_done = cbs != nullptr ? cbs->on_frame_buf_complete : nullptr;
+  panel->cb_ctx = user_ctx;
+  return ESP_OK;
+}
+
+// A pointer into one of the panel's own buffers switches the window to that buffer
+// (the real driver does so at the next vsync); anything else is copied into the
+// buffer on screen. The "frame done" event fires right away.
+extern "C" esp_err_t esp_lcd_panel_draw_bitmap(esp_lcd_panel_handle_t panel, int x_start,
+                                               int y_start, int x_end, int y_end,
+                                               const void* color_data) {
+  const size_t fb_px = static_cast<size_t>(panel->w) * panel->h;
+  const uint16_t* src = static_cast<const uint16_t*>(color_data);
+  bool switched = false;
+  for (uint32_t i = 0; i < panel->num_fbs; ++i) {
+    if (src >= panel->fbs[i] && src < panel->fbs[i] + fb_px) {
+      panel->fb = panel->fbs[i];
+      sim::setFramebuffer(panel->fb, static_cast<int>(panel->w), static_cast<int>(panel->h));
+      switched = true;
+      break;
+    }
+  }
+  if (!switched) {
+    const int w = x_end - x_start;
+    for (int y = y_start; y < y_end; ++y, src += w) {
+      memcpy(panel->fb + static_cast<size_t>(y) * panel->w + x_start, src,
+             static_cast<size_t>(w) * sizeof(uint16_t));
+    }
+  }
+  if (panel->on_frame_done != nullptr) {
+    panel->on_frame_done(panel, nullptr, panel->cb_ctx);
+  }
+  return ESP_OK;
 }
 
 extern "C" esp_err_t esp_lcd_dpi_panel_get_frame_buffer(esp_lcd_panel_handle_t panel,
                                                         uint32_t fb_num, void** fb0, ...) {
-  (void)fb_num;
-  *fb0 = panel->fb;
+  va_list ap;
+  va_start(ap, fb0);
+  *fb0 = panel->fbs[0];
+  for (uint32_t i = 1; i < fb_num && i < 2; ++i) {
+    void** out = va_arg(ap, void**);
+    *out = panel->fbs[i];
+  }
+  va_end(ap);
   sim::setFramebuffer(panel->fb, static_cast<int>(panel->w), static_cast<int>(panel->h));
   return ESP_OK;
 }

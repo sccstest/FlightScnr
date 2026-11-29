@@ -35,9 +35,22 @@ bool drawQrPayload(int center_x, int center_y, int module_px, const char* payloa
   const int box_x = center_x - box / 2;
   const int box_y = center_y - box / 2;
 
-  tft.fillRect(static_cast<int16_t>(box_x), static_cast<int16_t>(box_y),
-               static_cast<int16_t>(box), static_cast<int16_t>(box),
-               config::kTextOnBlack);
+  // White card with softly rounded corners. The radius stays inside the 4-module
+  // quiet zone, so scanners still see a clean margin round the finder squares.
+  const int rad = quiet_px / 2;
+  const uint16_t white = config::kTextOnBlack;
+  tft.fillRect(static_cast<int16_t>(box_x + rad), static_cast<int16_t>(box_y),
+               static_cast<int16_t>(box - 2 * rad), static_cast<int16_t>(box), white);
+  tft.fillRect(static_cast<int16_t>(box_x), static_cast<int16_t>(box_y + rad),
+               static_cast<int16_t>(box), static_cast<int16_t>(box - 2 * rad), white);
+  const int c0x = box_x + rad;
+  const int c1x = box_x + box - 1 - rad;
+  const int c0y = box_y + rad;
+  const int c1y = box_y + box - 1 - rad;
+  tft.fillCircle(static_cast<int16_t>(c0x), static_cast<int16_t>(c0y), static_cast<int16_t>(rad), white);
+  tft.fillCircle(static_cast<int16_t>(c1x), static_cast<int16_t>(c0y), static_cast<int16_t>(rad), white);
+  tft.fillCircle(static_cast<int16_t>(c0x), static_cast<int16_t>(c1y), static_cast<int16_t>(rad), white);
+  tft.fillCircle(static_cast<int16_t>(c1x), static_cast<int16_t>(c1y), static_cast<int16_t>(rad), white);
 
   const int code_x = box_x + quiet_px;
   const int code_y = box_y + quiet_px;

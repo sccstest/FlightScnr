@@ -17,6 +17,10 @@
 
 #include "hardware/aa_raster.h"
 #include "hardware/gfx_log.h"
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+#include "config.h"
+#include "hardware/p4_dsi_panel.h"
+#endif
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -294,6 +298,43 @@ bool PlaneGfx::targetUsesPixelAlign2() const {
   return Arduino_TFT::pixelAlign2() && hardware_panel_;
 }
 
+bool PlaneGfx::offscreenWorthwhile() const {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // Framebuffer panel in PSRAM: a full-screen blit is a few ms, and composing in RAM
+  // is what smooths circles, arcs and triangles (they are hard-edged on the panel).
+  return true;
+#else
+  return Arduino_TFT::pixelAlign2();
+#endif
+}
+
+void PlaneGfx::beginFrame() {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  Arduino_GFX* panel = offscreen_active_ ? saved_gfx_ : (hardware_panel_ ? gfx_ : nullptr);
+  if (config::kPanelDoubleBuffer && panel != nullptr) {
+    static_cast<Arduino_P4Dsi*>(panel)->beginFrame();
+  }
+#endif
+}
+
+void PlaneGfx::endFrame() {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  Arduino_GFX* panel = offscreen_active_ ? saved_gfx_ : (hardware_panel_ ? gfx_ : nullptr);
+  if (!config::kPanelDoubleBuffer || panel == nullptr) {
+    return;
+  }
+  // Hold the panel lock while the buffers swap, so nothing draws half into each.
+  const bool lock = s_panel_mutex != nullptr && write_depth_ == 0;
+  if (lock) {
+    xSemaphoreTake(s_panel_mutex, portMAX_DELAY);
+  }
+  static_cast<Arduino_P4Dsi*>(panel)->endFrame();
+  if (lock) {
+    xSemaphoreGive(s_panel_mutex);
+  }
+#endif
+}
+
 void PlaneGfx::drawLinePixelAlign2(int16_t x0, int16_t y0, int16_t x1, int16_t y1,
                                    uint16_t color) {
   int16_t dx = static_cast<int16_t>(abs(x1 - x0));
@@ -547,6 +588,7 @@ void PlaneGfx::setTextSize(uint8_t size) {
 
 void PlaneGfx::setFont(const GFXfont* font) {
   aa_font_ = nullptr;
+  tabular_digits_ = false;
   if (gfx_ != nullptr) {
     gfx_->setFont(font);
   }
@@ -554,6 +596,7 @@ void PlaneGfx::setFont(const GFXfont* font) {
 
 void PlaneGfx::setFont(const AaFont* font) {
   aa_font_ = font;
+  tabular_digits_ = false;
   if (gfx_ != nullptr) {
     gfx_->setFont(static_cast<const GFXfont*>(nullptr));
   }
@@ -642,6 +685,23 @@ void add(Kind kind, uint32_t us) {
 
 }  // namespace gfx_perf
 
+int16_t PlaneGfx::tabularAdvance() const {
+  if (!tabular_digits_ || aa_font_ == nullptr) {
+    return 0;
+  }
+  if (tab_font_ != aa_font_) {
+    int16_t adv = 0;
+    for (int c = '0'; c <= '9'; ++c) {
+      if (c >= aa_font_->first && c <= aa_font_->last) {
+        adv = std::max<int16_t>(adv, aa_font_->glyph[c - aa_font_->first].xAdvance);
+      }
+    }
+    tab_font_ = aa_font_;
+    tab_advance_ = adv;
+  }
+  return tab_advance_;
+}
+
 void PlaneGfx::getAaTextBounds(const char* text, int16_t x, int16_t y, int16_t* x1,
                                int16_t* y1, uint16_t* w, uint16_t* h) const {
   *x1 = x;
@@ -659,6 +719,7 @@ void PlaneGfx::getAaTextBounds(const char* text, int16_t x, int16_t y, int16_t* 
   int16_t cursor_x = x;
   const int16_t cursor_y = y;
   bool any = false;
+  const int16_t tab = tabularAdvance();
 
   for (const char* p = text; *p != '\0'; ++p) {
     const uint8_t c = static_cast<uint8_t>(*p);
@@ -667,6 +728,30 @@ void PlaneGfx::getAaTextBounds(const char* text, int16_t x, int16_t y, int16_t* 
       continue;
     }
     const AaGlyph& g = aa_font_->glyph[c - aa_font_->first];
+    if (tab > 0 && c >= '0' && c <= '9') {
+      // Tabular digit: the whole cell counts, whatever the glyph's ink, so "1" and
+      // "8" measure (and align) the same.
+      const int16_t cx1 = static_cast<int16_t>(cursor_x + tab - 1);
+      if (cursor_x < min_x) {
+        min_x = cursor_x;
+      }
+      if (cx1 > max_x) {
+        max_x = cx1;
+      }
+      if (g.width > 0 && g.height > 0) {
+        const int16_t gy0 = static_cast<int16_t>(cursor_y + g.yOffset);
+        const int16_t gy1 = static_cast<int16_t>(gy0 + g.height - 1);
+        if (gy0 < min_y) {
+          min_y = gy0;
+        }
+        if (gy1 > max_y) {
+          max_y = gy1;
+        }
+      }
+      any = true;
+      cursor_x = static_cast<int16_t>(cursor_x + tab);
+      continue;
+    }
     if (g.width > 0 && g.height > 0) {
       const int16_t gx0 = static_cast<int16_t>(cursor_x + g.xOffset);
       const int16_t gy0 = static_cast<int16_t>(cursor_y + g.yOffset);
@@ -861,6 +946,7 @@ void PlaneGfx::drawAaString(const char* text, int16_t cursor_x, int16_t cursor_y
   const uint16_t fg = text_fg_;
   const bool transparent = text_transparent_;
   const uint16_t opaque_bg = text_bg_;
+  const int16_t tab = tabularAdvance();
 
   for (const char* p = text; *p != '\0'; ++p) {
     const uint8_t c = static_cast<uint8_t>(*p);
@@ -871,12 +957,16 @@ void PlaneGfx::drawAaString(const char* text, int16_t cursor_x, int16_t cursor_y
     const AaGlyph& g = aa_font_->glyph[c - aa_font_->first];
     const int16_t gw = g.width;
     const int16_t gh = g.height;
+    // Tabular digit: fixed step, glyph centered in its cell (see setTabularDigits).
+    const bool tab_digit = tab > 0 && c >= '0' && c <= '9';
+    const int16_t advance = tab_digit ? tab : static_cast<int16_t>(g.xAdvance);
+    const int16_t shift = tab_digit ? static_cast<int16_t>((tab - g.xAdvance) / 2) : 0;
     if (gw <= 0 || gh <= 0) {
-      x = static_cast<int16_t>(x + g.xAdvance);
+      x = static_cast<int16_t>(x + advance);
       continue;
     }
 
-    const int16_t ox = static_cast<int16_t>(x + g.xOffset);
+    const int16_t ox = static_cast<int16_t>(x + shift + g.xOffset);
     const int16_t oy = static_cast<int16_t>(y + g.yOffset);
 
     if (fb_ != nullptr) {
@@ -909,7 +999,7 @@ void PlaneGfx::drawAaString(const char* text, int16_t cursor_x, int16_t cursor_y
           }
         }
       }
-      x = static_cast<int16_t>(x + g.xAdvance);
+      x = static_cast<int16_t>(x + advance);
       continue;
     }
 
@@ -974,7 +1064,7 @@ void PlaneGfx::drawAaString(const char* text, int16_t cursor_x, int16_t cursor_y
       }
     }
 
-    x = static_cast<int16_t>(x + g.xAdvance);
+    x = static_cast<int16_t>(x + advance);
   }
 }
 
@@ -1058,7 +1148,7 @@ bool PlaneGfx::beginOffscreen() {
   if (offscreen_active_ || gfx_ == nullptr || !hardware_panel_ || write_depth_ != 0) {
     return false;
   }
-  if (!Arduino_TFT::pixelAlign2()) {
+  if (!offscreenWorthwhile()) {
     return false;
   }
   const int16_t w = static_cast<int16_t>(gfx_->width());

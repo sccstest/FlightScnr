@@ -842,11 +842,16 @@ void drawMetrics(const char* dist, const char* alt, const char* speed, int y_lab
   const int half_value = circleHalfWidthAtRow(y_value, value_h);
   const int half = half_label < half_value ? half_label : half_value;
   const int pad = ui::sc(4);
-  const int gap = ui::sc(8);
+  // A little tighter than before: tabular digits are wider than "1"-heavy proportional
+  // numbers, and the values should keep the large size where they did.
+  const int gap = ui::sc(6);
 
   // Values step down a size when the three columns don't fit low in the circle
   // (e.g. "288 mph" next to "36,000 ft").
-  const UiTextStyle candidates[3] = {displayFontBody(), displayFontTag(), displayFontDetail()};
+  // Tabular digits: the live values keep their width as they tick.
+  const UiTextStyle candidates[3] = {displayFontTabular(displayFontBody()),
+                                     displayFontTabular(displayFontTag()),
+                                     displayFontTabular(displayFontDetail())};
   UiTextStyle value_style = candidates[0];
   int widths[3];
   for (const UiTextStyle& style : candidates) {
