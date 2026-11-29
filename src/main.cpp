@@ -48,6 +48,7 @@
 #include "ui/details_screen.h"
 #include "ui/disclaimer_screen.h"
 #include "ui/display_prefs.h"
+#include "ui/look_prefs.h"
 #include "ui/boot_screens.h"
 #include "ui/flight_detail_screen.h"
 #include "ui/info_screen.h"
@@ -2816,6 +2817,7 @@ void setup() {
   ui::radar::scaleBootLoad();
   ui::radar::accentBootLoad();
   ui::displayPrefsBootLoad();
+  ui::look::bootLoad();
   services::adsb::trafficFilterBootLoad();
   services::clock::bootLoad();
   services::weather::bootLoad();
