@@ -24,6 +24,7 @@
 #include "services/rain_radar.h"
 #include "geo/flat_earth.h"
 #include "services/map_center.h"
+#include "services/off_hours.h"
 #include "ui/aircraft_icon.h"
 #include "ui/aircraft_symbol.h"
 #include "ui/alert_flash.h"
@@ -121,19 +122,32 @@ struct CachedAircraftMarker {
    *  repainted, and the new marker's too. */
   IntRect rects[kMaxPlaneRects];
   uint8_t rect_count = 0;
+  /** Opacity it was drawn at (4C plane fades; 255 elsewhere), and whether it is a
+   *  fading-out ghost rather than a live plane (see "Plane fades"). */
+  uint8_t alpha = 255;
+  bool ghost = false;
 };
 
 static_assert(services::adsb::kMaxAircraft <= label_layout::kMaxTargets,
               "label_layout would silently drop tags for the extra aircraft");
 
-using MarkerArray = CachedAircraftMarker[services::adsb::kMaxAircraft];
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+/** Planes that left keep being drawn while they fade out (see "Plane fades"). */
+constexpr size_t kMaxGhosts = services::adsb::kMaxAircraft;
+#else
+constexpr size_t kMaxGhosts = 0;
+#endif
+/** Markers per frame: every live plane, plus the fading-out ghosts. */
+constexpr size_t kMaxMarkers = services::adsb::kMaxAircraft + kMaxGhosts;
+
+using MarkerArray = CachedAircraftMarker[kMaxMarkers];
 FS_BIG_STATIC(MarkerArray, s_prev_aircraft_markers)
 #define s_prev_aircraft_markers FS_BIG_STATIC_REF(s_prev_aircraft_markers)
 size_t s_prev_aircraft_marker_count = 0;
 /** Scratch for ADS-B refresh — must not live on loopTask stack (~8 KB). */
 FS_BIG_STATIC(MarkerArray, s_current_aircraft_markers)
 #define s_current_aircraft_markers FS_BIG_STATIC_REF(s_current_aircraft_markers)
-bool s_marker_prev_used[services::adsb::kMaxAircraft] = {};
+bool s_marker_prev_used[kMaxMarkers] = {};
 
 #if defined(FLIGHTSCNR_SIM)
 // --- Simulator self-checks -----------------------------------------------------------
@@ -462,6 +476,10 @@ struct PlaneView {
   int32_t dist_sq = 0;
   float disp_track = 0.0f;
   int8_t motion_slot = -1;   ///< plane_motion slot when gliding, else -1
+  /** Plane fades (4C): opacity as drawn now, and when it began to fade in. */
+  uint8_t alpha = 255;
+  uint32_t fade_start_ms = 0;
+  uint32_t key = 0;          ///< identity (label key) this view was built for
   uint16_t base_color = 0;
   label_layout::Box tag_box{};  ///< empty when no tag is drawn
   TagText text;
@@ -483,6 +501,323 @@ uint8_t s_sym_order[services::adsb::kMaxAircraft];
 size_t s_sym_order_count = 0;
 bool s_views_valid = false;
 uint32_t s_views_sig = 0;
+
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+// --- Plane fades (look switch "Plane fades", 4C) -------------------------------------
+// A plane that first shows up (first data, into the fetch radius, from the rim into
+// the grid) fades in over kPlaneFadeMs instead of popping; one that goes (out of range,
+// lost, hidden, cleared after an outage) fades out. Both kinds of change are found in
+// refreshPlaneViews() by comparing the new views with the last ones by identity (label
+// key) and kind (rim icon or full symbol): a plane crossing the ring so cross-fades its
+// rim icon into its full symbol.
+//
+// A plane that went is kept as a ghost: its last view and its aircraft as drawn, frozen
+// in place, drawn under the live planes until it has faded out. Ghosts are not in
+// s_views, so nothing can select them, and the overhead sign and the tag layout never
+// see them. If the plane comes back while its ghost fades, it fades in again from the
+// ghost's opacity.
+//
+// Opacity is group opacity: a part (symbol with shadow and brackets, rim icon, tag with
+// halo) is drawn as usual and then mixed with what was under it, so a faint plane never
+// shows its shadow through its own wings. It applies inside the part's own rect only,
+// so the bounds contract holds. The opacity of every view and ghost is set when the
+// views are built or moved (refreshPlaneViews(), animatePlaneViews()), never while
+// drawing, so a region rebuild draws exactly what a full one does. Fade frames ride the
+// glide tick (glideTick()); the marker diff repaints a part whose opacity changed.
+constexpr uint32_t kPlaneFadeMs = 450;
+
+/** kPlaneFadeMs; the simulator stretches it with FLIGHTSCNR_SIM_SLOW_FADES=<ms> for
+ *  screenshots mid-fade. */
+uint32_t planeFadeMs() {
+#if defined(FLIGHTSCNR_SIM)
+  static const uint32_t ms = [] {
+    const char* e = getenv("FLIGHTSCNR_SIM_SLOW_FADES");
+    const long v = e != nullptr ? atol(e) : 0;
+    return v > 0 ? static_cast<uint32_t>(v) : kPlaneFadeMs;
+  }();
+  return ms;
+#else
+  return kPlaneFadeMs;
+#endif
+}
+constexpr uint32_t kFadeVisOne = 1024;  ///< fully visible, in fade "visibility" units
+
+struct Ghost {
+  PlaneView v;                     ///< as last drawn; v.alpha is its opacity now
+  services::adsb::Aircraft plane;  ///< its aircraft then (the list has moved on)
+  uint32_t start_ms = 0;           ///< when it began to fade out
+  uint32_t from_vis = 0;           ///< visibility it started from (it may have been fading in)
+};
+using GhostArray = Ghost[kMaxGhosts];
+FS_BIG_STATIC(GhostArray, s_ghosts)
+#define s_ghosts FS_BIG_STATIC_REF(s_ghosts)
+size_t s_ghost_count = 0;
+
+/** The views and their aircraft as last built, for finding the planes that went. */
+FS_BIG_STATIC(ViewArray, s_prev_views)
+#define s_prev_views FS_BIG_STATIC_REF(s_prev_views)
+using PlaneCopyArray = services::adsb::Aircraft[services::adsb::kMaxAircraft];
+FS_BIG_STATIC(PlaneCopyArray, s_view_planes)
+#define s_view_planes FS_BIG_STATIC_REF(s_view_planes)
+FS_BIG_STATIC(PlaneCopyArray, s_prev_view_planes)
+#define s_prev_view_planes FS_BIG_STATIC_REF(s_prev_view_planes)
+/** s_view_planes holds the aircraft of this many views (built with fades on). */
+size_t s_view_planes_count = 0;
+/** Next view refresh shows every plane at once: no fade-ins, no ghosts (radar just
+ *  shown, a look switch changed, the map frame changed). */
+bool s_fade_seed = true;
+uint32_t s_fade_frame_sig = 0;
+/** Views still fading in (alpha < 255). */
+size_t s_fading_in_count = 0;
+/** [perf]: parts drawn faded and the time their save + blend took. */
+uint32_t s_fade_parts = 0;
+uint32_t s_fade_us = 0;
+
+bool planeFadesOn() { return ui::look::enabled(ui::look::Feature::PlaneFades); }
+
+/** True while a fade still moves: glide frames must keep coming. */
+bool planeFadesAnimating() { return s_ghost_count > 0 || s_fading_in_count > 0; }
+
+uint32_t fadeInVis(uint32_t start_ms, uint32_t now_ms) {
+  const uint32_t el = now_ms - start_ms;
+  return el >= planeFadeMs() ? kFadeVisOne : el * kFadeVisOne / planeFadeMs();
+}
+
+uint32_t ghostVis(const Ghost& g, uint32_t now_ms) {
+  const uint32_t el = now_ms - g.start_ms;
+  const uint32_t gone = el >= planeFadeMs() ? kFadeVisOne : el * kFadeVisOne / planeFadeMs();
+  return gone >= g.from_vis ? 0 : g.from_vis - gone;
+}
+
+/** Visibility -> opacity, eased (smoothstep) so the start and end are gentle. */
+uint8_t fadeAlpha(uint32_t vis) {
+  if (vis >= kFadeVisOne) {
+    return 255;
+  }
+  const uint32_t s2 = (vis * vis) >> 10;
+  const uint32_t s3 = (s2 * vis) >> 10;
+  const uint32_t e = 3 * s2 - 2 * s3;  // 0..1024
+  return static_cast<uint8_t>(std::min<uint32_t>(254, (e * 255 + 512) >> 10));
+}
+
+/** Grow-only PSRAM scratch: the pixels under a part drawn faded. */
+uint16_t* s_fade_under = nullptr;
+size_t s_fade_under_cap = 0;
+
+/**
+ * Draw one plane part at `alpha` (group opacity) inside `bounds`: the pixels there are
+ * kept, draw() paints the part as usual, then every pixel it changed is mixed back
+ * toward what was there. draw() returns false having drawn nothing (a clipped draw that
+ * cannot clip), and so does this. Straight-to-panel fallbacks draw it unfaded.
+ */
+template <typename DrawFn>
+bool drawAtAlpha(const IntRect& bounds, uint8_t alpha, DrawFn&& draw) {
+  if (alpha >= 255) {
+    return draw();
+  }
+  uint16_t* fb = s_draw->framebuffer();
+  if (fb == nullptr) {
+    return draw();
+  }
+  if (alpha == 0) {
+    return true;
+  }
+  const int fb_w = s_draw->framebufferWidth();
+  const int fb_h = s_draw->framebufferHeight();
+  const int x0 = std::max(0, bounds.x);
+  const int y0 = std::max(0, bounds.y);
+  const int x1 = std::min(fb_w, bounds.x + bounds.w);
+  const int y1 = std::min(fb_h, bounds.y + bounds.h);
+  if (x1 <= x0 || y1 <= y0) {
+    return draw();
+  }
+  const int w = x1 - x0;
+  const size_t n = static_cast<size_t>(w) * static_cast<size_t>(y1 - y0);
+  if (n > s_fade_under_cap) {
+    heap_caps_free(s_fade_under);
+    const size_t want = std::max<size_t>(n, 16 * 1024);
+    s_fade_under = static_cast<uint16_t*>(
+        heap_caps_malloc(want * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    s_fade_under_cap = s_fade_under != nullptr ? want : 0;
+    if (s_fade_under == nullptr) {
+      return draw();  // no memory: unfaded rather than not at all
+    }
+  }
+  const uint32_t t0 = micros();
+  for (int y = y0; y < y1; ++y) {
+    memcpy(s_fade_under + static_cast<size_t>(y - y0) * w, fb + static_cast<size_t>(y) * fb_w + x0,
+           static_cast<size_t>(w) * sizeof(uint16_t));
+  }
+  const uint32_t t_draw0 = micros();
+  if (!draw()) {
+    return false;
+  }
+  const uint32_t t_draw1 = micros();
+  for (int y = y0; y < y1; ++y) {
+    uint16_t* row = fb + static_cast<size_t>(y) * fb_w + x0;
+    const uint16_t* under = s_fade_under + static_cast<size_t>(y - y0) * w;
+    for (int x = 0; x < w; ++x) {
+      if (row[x] != under[x]) {
+        row[x] = hardware::aa::blend565(row[x], under[x], alpha);
+      }
+    }
+  }
+  ++s_fade_parts;
+  s_fade_us += (t_draw0 - t0) + (micros() - t_draw1);
+  return true;
+}
+
+/** Fade state follows the map frame: a new range, facing or center starts over. */
+uint32_t fadeFrameSignature() {
+  uint32_t h = 2166136261u;
+  auto mix = [&h](const void* p, size_t len) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < len; ++i) {
+      h = (h ^ b[i]) * 16777619u;
+    }
+  };
+  const uint16_t facing = radar::facingDeg();
+  const float label_km = radar::scaleActive().label_km;
+  const double c[2] = {services::map_center::latitude(), services::map_center::longitude()};
+  mix(&facing, sizeof(facing));
+  mix(&label_km, sizeof(label_km));
+  mix(c, sizeof(c));
+  return h;
+}
+
+void removeGhost(size_t i) {
+  // Keep the order: ghosts draw in the order they went.
+  for (size_t j = i + 1; j < s_ghost_count; ++j) {
+    s_ghosts[j - 1] = s_ghosts[j];
+  }
+  --s_ghost_count;
+}
+
+void addGhost(const PlaneView& v, const services::adsb::Aircraft& plane, uint32_t vis,
+              uint32_t now_ms) {
+  if (vis == 0) {
+    return;
+  }
+  if (s_ghost_count >= kMaxGhosts) {
+    removeGhost(0);  // the oldest goes at once (the marker diff erases it)
+  }
+  Ghost& g = s_ghosts[s_ghost_count++];
+  g.v = v;
+  g.v.motion_slot = -1;     // frozen where it was last drawn
+  g.v.highlighted = false;  // the alert pulse only repaints live planes
+  g.v.index = 0xFFFF;
+  g.plane = plane;
+  g.start_ms = now_ms;
+  g.from_vis = vis;
+  g.v.alpha = fadeAlpha(vis);
+}
+
+/** Ghost tags were measured with the tag font of their time: drop them when it changes. */
+void dropGhostTags() {
+  for (size_t i = 0; i < s_ghost_count; ++i) {
+    s_ghosts[i].v.tag_box = label_layout::Box{};
+    s_ghosts[i].v.tag_ext = aircraft_icon::Extent{};
+  }
+}
+
+bool ghostSymbolsShown() {
+  for (size_t i = 0; i < s_ghost_count; ++i) {
+    if (!s_ghosts[i].v.beyond) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * New views against the last ones (called at the end of refreshPlaneViews(), with the
+ * last views in s_prev_views): carry each plane's fade-in on, start one for a plane that
+ * is new (or picks up its ghost's), and turn every plane that went into a ghost.
+ */
+void applyPlaneFades(size_t prev_count, bool seed, uint32_t now_ms) {
+  static bool prev_matched[services::adsb::kMaxAircraft];
+  memset(prev_matched, 0, sizeof(prev_matched));
+  s_fading_in_count = 0;
+  for (size_t i = 0; i < s_view_count; ++i) {
+    PlaneView& v = s_views[i];
+    if (seed) {
+      v.fade_start_ms = now_ms - planeFadeMs();
+      v.alpha = 255;
+      continue;
+    }
+    int found = -1;
+    if (i < prev_count && !prev_matched[i] && s_prev_views[i].key == v.key &&
+        s_prev_views[i].beyond == v.beyond) {
+      found = static_cast<int>(i);
+    }
+    for (size_t p = 0; found < 0 && p < prev_count; ++p) {
+      if (!prev_matched[p] && s_prev_views[p].key == v.key &&
+          s_prev_views[p].beyond == v.beyond) {
+        found = static_cast<int>(p);
+      }
+    }
+    if (found >= 0) {
+      prev_matched[found] = true;
+      v.fade_start_ms = s_prev_views[found].fade_start_ms;
+    } else {
+      v.fade_start_ms = now_ms;
+      for (size_t g = 0; g < s_ghost_count; ++g) {
+        if (s_ghosts[g].v.key == v.key && s_ghosts[g].v.beyond == v.beyond) {
+          // Back while it faded out: fade in again from where the ghost was.
+          const uint32_t vis = ghostVis(s_ghosts[g], now_ms);
+          v.fade_start_ms = now_ms - vis * planeFadeMs() / kFadeVisOne;
+          removeGhost(g);
+          break;
+        }
+      }
+    }
+    v.alpha = fadeAlpha(fadeInVis(v.fade_start_ms, now_ms));
+    s_fading_in_count += v.alpha < 255 ? 1 : 0;
+  }
+  if (seed) {
+    s_ghost_count = 0;
+    return;
+  }
+  for (size_t p = 0; p < prev_count; ++p) {
+    if (!prev_matched[p]) {
+      addGhost(s_prev_views[p], s_prev_view_planes[p],
+               fadeInVis(s_prev_views[p].fade_start_ms, now_ms), now_ms);
+    }
+  }
+}
+
+/** Glide frame: every fade one step on, finished ghosts dropped. True when anything
+ *  drawn changed opacity or went. */
+bool stepPlaneFades(uint32_t now_ms) {
+  bool changed = false;
+  if (s_fading_in_count > 0) {
+    s_fading_in_count = 0;
+    for (size_t i = 0; i < s_view_count; ++i) {
+      PlaneView& v = s_views[i];
+      if (v.alpha >= 255) {
+        continue;
+      }
+      const uint8_t a = fadeAlpha(fadeInVis(v.fade_start_ms, now_ms));
+      changed |= a != v.alpha;
+      v.alpha = a;
+      s_fading_in_count += a < 255 ? 1 : 0;
+    }
+  }
+  for (size_t i = 0; i < s_ghost_count;) {
+    const uint32_t vis = ghostVis(s_ghosts[i], now_ms);
+    const uint8_t a = fadeAlpha(vis);
+    if (vis == 0 || a == 0) {
+      removeGhost(i);
+      changed = true;
+      continue;
+    }
+    changed |= a != s_ghosts[i].v.alpha;
+    s_ghosts[i].v.alpha = a;
+    ++i;
+  }
+  return changed;
+}
+#endif
 
 /** Luma at or above this is a light map; tag ink switches to dark. */
 constexpr uint8_t kTagLightBackgroundLuma = 140;
@@ -588,9 +923,10 @@ struct TagRender {
   uint8_t* mem = nullptr;
   size_t cap = 0;
 };
-/** More than the most tags on screen at once (one per aircraft), so a busy sky never
- *  evicts a tag it is still drawing. Entries ~100 B (PSRAM) plus ~5-10 KB of pixels. */
-constexpr size_t kTagRenderCacheSize = services::adsb::kMaxAircraft + 8;
+/** More than the most tags on screen at once (one per aircraft, plus a few fading-out
+ *  ghosts), so a busy sky never evicts a tag it is still drawing. Entries ~100 B (PSRAM)
+ *  plus ~5-10 KB of pixels, allocated as used. */
+constexpr size_t kTagRenderCacheSize = services::adsb::kMaxAircraft + 24;
 using TagRenderArray = TagRender[kTagRenderCacheSize];
 FS_BIG_STATIC(TagRenderArray, s_tag_renders)
 #define s_tag_renders FS_BIG_STATIC_REF(s_tag_renders)
@@ -1153,6 +1489,7 @@ void updateTagDensity(size_t n) {
                 static_cast<unsigned>(s_tag_level), static_cast<unsigned>(level));
   s_tag_level = level;
   s_tag_style = s_tag_styles[level];
+  dropGhostTags();  // measured with the old font: they could not be drawn as measured
   // Every tag changes size: repaint the whole aircraft layer, not just moved markers.
   radarDisplayInvalidateAircraft();
 }
@@ -1377,6 +1714,10 @@ void setTagExtent(PlaneView& v) {
   v.tag_ext = e;
 }
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+void idleGlowViewsChanged();
+#endif
+
 /**
  * Rebuild the per-plane views and place every visible tag as a set. Runs once per
  * ADS-B poll and on full rebuilds; region rebuilds (alert pulse, banner, toast)
@@ -1401,6 +1742,23 @@ void refreshPlaneViews() {
   if (smooth) {
     plane_motion::beginPass(now_ms, motionFrameSignature());
   }
+
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // Plane fades: keep the last views (and their aircraft, which the list no longer
+  // has) to find the planes that came and went.
+  const bool fades = planeFadesOn();
+  const uint32_t fade_frame = fadeFrameSignature();
+  const bool fade_seed = s_fade_seed || !fades || fade_frame != s_fade_frame_sig ||
+                         s_view_planes_count != s_view_count;
+  s_fade_seed = false;
+  s_fade_frame_sig = fade_frame;
+  const size_t fade_prev_count = fade_seed ? 0 : s_view_count;
+  if (fade_prev_count > 0) {
+    memcpy(&s_prev_views[0], &s_views[0], fade_prev_count * sizeof(PlaneView));
+    memcpy(&s_prev_view_planes[0], &s_view_planes[0],
+           fade_prev_count * sizeof(services::adsb::Aircraft));
+  }
+#endif
 
   s_view_count = 0;
   s_dot_order_count = 0;
@@ -1445,6 +1803,7 @@ void refreshPlaneViews() {
     PlaneView& v = s_views[s_view_count];
     v = PlaneView{};
     v.index = static_cast<uint16_t>(i);
+    v.key = s_aircraft_label_keys[i];
     v.in_range = inside;
     v.beyond = !inside;
     v.motion_slot = static_cast<int8_t>(motion_slot);
@@ -1482,6 +1841,14 @@ void refreshPlaneViews() {
   }
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  applyPlaneFades(fade_prev_count, fade_seed, now_ms);
+  s_view_planes_count = 0;
+  if (fades) {
+    for (size_t vi = 0; vi < s_view_count; ++vi) {
+      s_view_planes[vi] = planes[s_views[vi].index];
+    }
+    s_view_planes_count = s_view_count;
+  }
   // May change the tag font (and invalidate the layer) before anything is measured.
   updateTagDensity(visible);
 #endif
@@ -1542,6 +1909,9 @@ void refreshPlaneViews() {
   sortOrderFarFirst(s_sym_order, s_sym_order_count);
   s_views_sig = viewsSignature();
   s_views_valid = true;
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  idleGlowViewsChanged();
+#endif
 }
 
 /** Views for a region rebuild: false when they no longer match the aircraft list or
@@ -1552,7 +1922,7 @@ bool planeViewsCurrent() { return s_views_valid && viewsSignature() == s_views_s
  * Glide frame: move every gliding plane to where it is right now, its tag rigidly
  * with it (the layout is only re-solved per poll, so tags do not jitter). Inside /
  * beyond, highlight, text and draw order stay as the last refresh decided them. True
- * when any plane moved a pixel or its icon turned a step.
+ * when any plane moved a pixel or its icon turned a step, or (4C) a fade stepped.
  */
 bool animatePlaneViews(uint32_t now_ms) {
   const float px_per_km =
@@ -1587,6 +1957,11 @@ bool animatePlaneViews(uint32_t now_ms) {
       changed = true;
     }
   }
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  if (stepPlaneFades(now_ms)) {
+    changed = true;
+  }
+#endif
   return changed;
 }
 
@@ -2384,6 +2759,121 @@ void paintClippedItem(const IntRect& bounds, DrawFn&& draw) {
   paintItem(bounds, [&] { draw(nullptr); });
 }
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+// --- Idle glow (look switch "Idle glow", 4C) -----------------------------------------
+// While the scope is empty ("No aircraft in range", "Looking for aircraft"), a soft blue
+// halo breathes around the "you are here" dot (one breath per kIdleGlowPeriodMs), so the
+// screen visibly lives. Only its small square is repainted, at most ~10 times a second,
+// and only when the breath has moved a step. Never with a plane (or a fading-out plane)
+// on the grid, and not during off-hours (night mode dims the panel or turns it off).
+// The step drawn is held in s_glow_level and only changed here, between frames, so a
+// region rebuild draws exactly what a full one does.
+
+constexpr unsigned long kIdleGlowPeriodMs = 4000;
+constexpr unsigned long kIdleGlowFrameMs = 100;
+constexpr int kIdleGlowLevels = 16;
+/** 0 = no glow; 1..kIdleGlowLevels = breath from in to out. */
+uint8_t s_glow_level = 0;
+/** [perf]: glow repaints and the time drawing it took. */
+uint32_t s_glow_frames = 0;
+uint32_t s_glow_us = 0;
+
+/** Just outside the dot's thin dark edge (drawGridForMode: radius sc(7) + 1). */
+int idleGlowInnerR() { return ui::sc(7) + 2; }
+int idleGlowMaxR() { return idleGlowInnerR() + ui::sc(16); }
+
+IntRect idleGlowRect() {
+  const int r = idleGlowMaxR() + 1;
+  return IntRect{radar::kCenterX - r, radar::kCenterY - r, 2 * r + 1, 2 * r + 1};
+}
+
+/** The scope is empty and the switch is on (off-hours is checked in tickIdleGlow()). */
+bool idleGlowAllowed() {
+  return ui::look::enabled(ui::look::Feature::IdleGlow) &&
+         (s_pill == StatusPill::Empty || s_pill == StatusPill::Waiting) &&
+         s_sym_order_count == 0 && !ghostSymbolsShown();
+}
+
+void setIdleGlowLevel(uint8_t level) {
+  if (level == s_glow_level) {
+    return;
+  }
+  s_glow_level = level;
+  regionAdd(&s_dirty, idleGlowRect());
+  ++s_glow_frames;
+}
+
+/** After the views changed: a plane on the grid ends the glow in the same frame. */
+void idleGlowViewsChanged() {
+  if (s_glow_level != 0 && !idleGlowAllowed()) {
+    setIdleGlowLevel(0);
+  }
+}
+
+/** Once per radar frame: the breath's next step, or off. */
+void tickIdleGlow(unsigned long now) {
+  if (!idleGlowAllowed()) {
+    setIdleGlowLevel(0);
+    return;
+  }
+  static unsigned long s_last_ms = 0;
+  if (s_glow_level != 0 && now - s_last_ms < kIdleGlowFrameMs) {
+    return;
+  }
+  s_last_ms = now;
+  if (services::offhours::active()) {
+    setIdleGlowLevel(0);
+    return;
+  }
+  const float phase =
+      static_cast<float>(now % kIdleGlowPeriodMs) / static_cast<float>(kIdleGlowPeriodMs);
+  const float breath = 0.5f - 0.5f * cosf(phase * 6.2831853f);  // 0 (in) .. 1 (out)
+  setIdleGlowLevel(static_cast<uint8_t>(
+      1 + lroundf(breath * static_cast<float>(kIdleGlowLevels - 1))));
+}
+
+/** The halo for s_glow_level: brightest right at the dot, fading out to its radius, which
+ *  (and its strength) breathes. Only into a RAM target; inside idleGlowRect(). */
+void drawIdleGlow() {
+  uint16_t* fb = s_draw->framebuffer();
+  if (s_glow_level == 0 || fb == nullptr) {
+    return;
+  }
+  const uint32_t t0 = micros();
+  const int fb_w = s_draw->framebufferWidth();
+  const int fb_h = s_draw->framebufferHeight();
+  const float breath =
+      static_cast<float>(s_glow_level - 1) / static_cast<float>(kIdleGlowLevels - 1);
+  const float r0 = static_cast<float>(idleGlowInnerR());
+  const float r1 = r0 + ui::scf(6.0f) + ui::scf(10.0f) * breath;  // <= idleGlowMaxR()
+  const float peak = 70.0f + 80.0f * breath;                       // of 255
+  // The dot's blue, lighter: it shows on the dark map as well as on the light one.
+  const uint16_t color = s_draw->color565(80, 160, 255);
+  const int cx = radar::kCenterX;
+  const int cy = radar::kCenterY;
+  const int reach = static_cast<int>(ceilf(r1));
+  const float r0_sq = r0 * r0;
+  const float r1_sq = r1 * r1;
+  for (int y = std::max(0, cy - reach); y <= std::min(fb_h - 1, cy + reach); ++y) {
+    const float dy = static_cast<float>(y - cy);
+    uint16_t* row = fb + static_cast<size_t>(y) * fb_w;
+    for (int x = std::max(0, cx - reach); x <= std::min(fb_w - 1, cx + reach); ++x) {
+      const float dx = static_cast<float>(x - cx);
+      const float d_sq = dx * dx + dy * dy;
+      if (d_sq < r0_sq || d_sq >= r1_sq) {
+        continue;
+      }
+      const float d = sqrtf(d_sq);
+      const float t = (d - r0) / (r1 - r0);             // 0 at the dot .. 1 at the rim
+      const float in = std::min(1.0f, (d - r0) * 0.5f + 0.5f);  // a soft inner edge
+      const float a = peak * (1.0f - t) * (1.0f - t) * in;
+      row[x] = hardware::aa::blend565(color, row[x], static_cast<uint32_t>(a));
+    }
+  }
+  s_glow_us += micros() - t0;
+}
+#endif
+
 // --- Plane parts and their bounds ----------------------------------------------------
 // Bounds contract. A plane is drawn as separate parts, each by its own paint call
 // (paintClippedItem() / paintItem()) with its own rect from the functions below: the
@@ -2404,6 +2894,10 @@ void paintClippedItem(const IntRect& bounds, DrawFn&& draw) {
 // when it draws runs into the buffer: see paintClippedItem()), a slot in
 // planeDirtyRects() (raise kMaxPlaneRects), and in markerLookChanged() whatever
 // changes its pixels without moving any rect.
+//
+// Plane fades (4C) change no rect: a faded part is mixed back toward what was under it
+// inside its own rect (drawAtAlpha()), and its opacity is in markerLookChanged().
+// Fading-out ghosts are drawn through the same parts and rects as live planes.
 
 /** Half-side of a box that holds the full symbol at any heading. The icon is sc(28)
  *  square and rotates, so its corners reach ~sc(20); half + pad covers that. Some
@@ -2496,6 +2990,18 @@ void drawMilitaryBrackets(int cx, int cy, uint16_t color) {
 }
 #endif
 
+/** One plane part at opacity `alpha` (see drawAtAlpha()); elsewhere than the 4C, as is. */
+template <typename DrawFn>
+bool faded(const IntRect& bounds, uint8_t alpha, DrawFn&& draw) {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  return drawAtAlpha(bounds, alpha, draw);
+#else
+  (void)bounds;
+  (void)alpha;
+  return draw();
+#endif
+}
+
 /**
  * Planes, tags and overlays from the cached views, in their fixed stacking order.
  * The overhead sign is drawn as it stands: it picks its plane in
@@ -2507,44 +3013,90 @@ void drawAircraftLayer() {
     return;
   }
 
-  for (size_t d = 0; d < s_dot_order_count; ++d) {
-    const PlaneView& v = s_views[s_dot_order[d]];
-    paintClippedItem(dotBounds(v), [&](const hardware::RowClip* clip) {
-      return aircraft_symbol::drawCompact(*s_draw, v.x, v.y, v.disp_track, v.base_color,
-                                          &planes[v.index], clip);
-    });
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // Under everything: the empty scope's slow glow around the "you are here" dot.
+  if (s_glow_level != 0) {
+    paintItem(idleGlowRect(), [&] { drawIdleGlow(); });
   }
+#endif
 
+  // Each part at its view's opacity (faded(): plane fades, 4C; always 255 elsewhere).
+  auto paintDot = [&](const PlaneView& v, const services::adsb::Aircraft& plane) {
+    const IntRect b = dotBounds(v);
+    paintClippedItem(b, [&](const hardware::RowClip* clip) {
+      return faded(b, v.alpha, [&] {
+        return aircraft_symbol::drawCompact(*s_draw, v.x, v.y, v.disp_track, v.base_color,
+                                            &plane, clip);
+      });
+    });
+  };
   const bool pulse_on = services::alert::pulsePhase();
-  for (size_t d = 0; d < s_sym_order_count; ++d) {
-    const PlaneView& v = s_views[s_sym_order[d]];
-    paintClippedItem(symbolBounds(v), [&](const hardware::RowClip* clip) {
+  auto paintSymbol = [&](const PlaneView& v, const services::adsb::Aircraft& plane) {
+    const IntRect b = symbolBounds(v);
+    paintClippedItem(b, [&](const hardware::RowClip* clip) {
       if (clip != nullptr && v.military) {
         return false;  // the brackets are strokes: they do not clip
       }
-      const uint16_t color = viewColor(v, pulse_on);
-      if (!aircraft_symbol::draw(*s_draw, v.x, v.y, v.disp_track, color, &planes[v.index],
-                                 clip)) {
-        return false;
-      }
+      return faded(b, v.alpha, [&] {
+        const uint16_t color = viewColor(v, pulse_on);
+        if (!aircraft_symbol::draw(*s_draw, v.x, v.y, v.disp_track, color, &plane, clip)) {
+          return false;
+        }
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
-      if (v.military) {
-        drawMilitaryBrackets(v.x, v.y, color);
-      }
+        if (v.military) {
+          drawMilitaryBrackets(v.x, v.y, color);
+        }
 #endif
-      return true;
+        return true;
+      });
     });
+  };
+  auto paintTag = [&](const PlaneView& v) {
+    if (v.tag_box.empty()) {
+      return;
+    }
+    const IntRect b = tagBounds(v);
+    paintClippedItem(b, [&](const hardware::RowClip* clip) {
+      return faded(b, v.alpha, [&] { return drawTagForView(v, clip); });
+    });
+  };
+  const bool tags_shown = !ui::displayPrefsHideBlipDetails();
+
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // Fading-out ghosts under the live planes, each kind under its live kind.
+  for (size_t g = 0; g < s_ghost_count; ++g) {
+    if (s_ghosts[g].v.beyond) {
+      paintDot(s_ghosts[g].v, s_ghosts[g].plane);
+    }
   }
-  if (!ui::displayPrefsHideBlipDetails()) {
+#endif
+  for (size_t d = 0; d < s_dot_order_count; ++d) {
+    const PlaneView& v = s_views[s_dot_order[d]];
+    paintDot(v, planes[v.index]);
+  }
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  for (size_t g = 0; g < s_ghost_count; ++g) {
+    if (!s_ghosts[g].v.beyond) {
+      paintSymbol(s_ghosts[g].v, s_ghosts[g].plane);
+    }
+  }
+#endif
+  for (size_t d = 0; d < s_sym_order_count; ++d) {
+    const PlaneView& v = s_views[s_sym_order[d]];
+    paintSymbol(v, planes[v.index]);
+  }
+  if (tags_shown) {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+    for (size_t g = 0; g < s_ghost_count; ++g) {
+      if (!s_ghosts[g].v.beyond) {
+        paintTag(s_ghosts[g].v);
+      }
+    }
+#endif
     // Sorted farthest-first, so the closest tags draw last and land on top of
     // whatever residual overlap the resolver could not avoid.
     for (size_t d = 0; d < s_sym_order_count; ++d) {
-      const PlaneView& v = s_views[s_sym_order[d]];
-      if (v.tag_box.empty()) {
-        continue;
-      }
-      paintClippedItem(tagBounds(v),
-                       [&](const hardware::RowClip* clip) { return drawTagForView(v, clip); });
+      paintTag(s_views[s_sym_order[d]]);
     }
   }
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
@@ -3380,6 +3932,20 @@ void perfTick() {
   s_tag_builds = 0;
   s_tag_build_us = 0;
 #endif
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  if (s_fade_parts != 0 || s_glow_frames != 0) {
+    Serial.printf("[perf] fades: parts=%lu blend=%.1f ms (avg %.0f us) ghosts=%u | idle glow "
+                  "frames=%lu (%.1f ms)\n",
+                  static_cast<unsigned long>(s_fade_parts), static_cast<double>(s_fade_us) / 1000.0,
+                  s_fade_parts != 0 ? static_cast<double>(s_fade_us) / s_fade_parts : 0.0,
+                  static_cast<unsigned>(s_ghost_count), static_cast<unsigned long>(s_glow_frames),
+                  static_cast<double>(s_glow_us) / 1000.0);
+  }
+  s_fade_parts = 0;
+  s_fade_us = 0;
+  s_glow_frames = 0;
+  s_glow_us = 0;
+#endif
   s_perf_window_ms = now;
 }
 
@@ -4048,11 +4614,9 @@ size_t collectAircraftMarkers(CachedAircraftMarker* markers, size_t max_markers)
     return 0;
   }
   const services::adsb::Aircraft* planes = services::adsb::aircraftList();
-  size_t count = 0;
-  for (size_t i = 0; i < s_view_count && count < max_markers && planes != nullptr; ++i) {
-    const PlaneView& v = s_views[i];
-    CachedAircraftMarker& marker = markers[count++];
-    marker.plane = planes[v.index];
+  auto fill = [](CachedAircraftMarker& marker, const PlaneView& v,
+                 const services::adsb::Aircraft& plane, bool ghost) {
+    marker.plane = plane;
     marker.x = v.x;
     marker.y = v.y;
     marker.beyond_dot = v.beyond;
@@ -4063,7 +4627,19 @@ size_t collectAircraftMarkers(CachedAircraftMarker* markers, size_t max_markers)
     marker.text_hash = tagTextHash(v.text);
     marker.disp_track = v.disp_track;
     marker.rect_count = static_cast<uint8_t>(planeDirtyRects(v, marker.rects));
+    marker.alpha = v.alpha;
+    marker.ghost = ghost;
+  };
+  size_t count = 0;
+  for (size_t i = 0; i < s_view_count && count < max_markers && planes != nullptr; ++i) {
+    const PlaneView& v = s_views[i];
+    fill(markers[count++], v, planes[v.index], false);
   }
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  for (size_t g = 0; g < s_ghost_count && count < max_markers; ++g) {
+    fill(markers[count++], s_ghosts[g].v, s_ghosts[g].plane, true);
+  }
+#endif
   return count;
 }
 
@@ -4084,6 +4660,12 @@ bool aircraftIdentityMatch(const services::adsb::Aircraft& a,
   }
   constexpr float kPosEps = 0.001f;
   return fabsf(a.lat - b.lat) < kPosEps && fabsf(a.lon - b.lon) < kPosEps;
+}
+
+/** Same plane, and both live or both a fading-out ghost (a plane that leaves becomes a
+ *  ghost at the same spot: that is a new item, not the old one unchanged). */
+bool sameMarkerKind(const CachedAircraftMarker& a, const CachedAircraftMarker& b) {
+  return a.ghost == b.ghost && aircraftIdentityMatch(a.plane, b.plane);
 }
 
 /** Anything about the plane's look that can change its pixels without moving any of
@@ -4116,7 +4698,8 @@ bool markerLookChanged(const CachedAircraftMarker& prev, const CachedAircraftMar
   if (prev.color != curr.color || prev.look != curr.look || prev.text_hash != curr.text_hash) {
     return true;
   }
-  return false;
+  // Plane fades: the same parts at another opacity.
+  return prev.alpha != curr.alpha;
 }
 
 /** One plane, last frame and now: repaint everything it covered and covers when its look
@@ -4153,14 +4736,14 @@ void addChangedMarkerBounds(const CachedAircraftMarker* current, size_t curr_cou
     // Same slot first: glide frames (and most polls) list the planes in the same
     // order, so the search below is the exception.
     if (c < s_prev_aircraft_marker_count && !s_marker_prev_used[c] &&
-        aircraftIdentityMatch(s_prev_aircraft_markers[c].plane, current[c].plane)) {
+        sameMarkerKind(s_prev_aircraft_markers[c], current[c])) {
       prev_i = static_cast<int>(c);
     }
     for (size_t p = 0; prev_i < 0 && p < s_prev_aircraft_marker_count; ++p) {
       if (s_marker_prev_used[p]) {
         continue;
       }
-      if (aircraftIdentityMatch(s_prev_aircraft_markers[p].plane, current[c].plane)) {
+      if (sameMarkerKind(s_prev_aircraft_markers[p], current[c])) {
         prev_i = static_cast<int>(p);
       }
     }
@@ -4181,8 +4764,7 @@ void addChangedMarkerBounds(const CachedAircraftMarker* current, size_t curr_cou
 }
 
 void savePrevAircraftMarkers() {
-  s_prev_aircraft_marker_count =
-      collectAircraftMarkers(s_prev_aircraft_markers, services::adsb::kMaxAircraft);
+  s_prev_aircraft_marker_count = collectAircraftMarkers(s_prev_aircraft_markers, kMaxMarkers);
 }
 
 /**
@@ -4236,6 +4818,9 @@ void syncLookSwitches() {
   // Turned off and on again later, planes must start from their fixes, not glide in
   // from wherever they were drawn when it went off.
   plane_motion::reset();
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  s_fade_seed = true;  // a switch flipped is not traffic arriving
+#endif
   s_basemap_bg_stale = true;
   s_dirty.full = true;
   s_content_base_valid = false;
@@ -4248,9 +4833,16 @@ void syncLookSwitches() {
  * moved; the caller then rebuilds and blits with rebuildAndBlitDirty(true).
  */
 bool glideTick(unsigned long now) {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // Plane fades step on the same frames (also with smooth motion off).
+  if (!smoothMotionOn() && !planeFadesAnimating()) {
+    return false;
+  }
+#else
   if (!smoothMotionOn()) {
     return false;
   }
+#endif
   static unsigned long s_last_glide_ms = 0;
   if (now - s_last_glide_ms < s_glide_interval_ms) {
     return false;
@@ -4265,8 +4857,7 @@ bool glideTick(unsigned long now) {
   if (!animatePlaneViews(static_cast<uint32_t>(now))) {
     return false;
   }
-  const size_t curr_count =
-      collectAircraftMarkers(s_current_aircraft_markers, services::adsb::kMaxAircraft);
+  const size_t curr_count = collectAircraftMarkers(s_current_aircraft_markers, kMaxMarkers);
   addChangedMarkerBounds(s_current_aircraft_markers, curr_count, &s_dirty);
   return true;
 }
@@ -4327,6 +4918,9 @@ void radarDisplayRefreshSweep() {
       s_last_pill_check_ms = now_ms;
       syncStatusPill();
     }
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+    tickIdleGlow(now_ms);
+#endif
   }
 
   if (s_basemap_bg_stale) {
@@ -4461,6 +5055,11 @@ void radarDisplayDraw() {
   s_prev_spoke_count = 0;
   s_display_sweep_init = false;
   s_prev_aircraft_marker_count = 0;
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // The radar coming on screen shows its planes at once; nothing left over fades.
+  s_fade_seed = true;
+  s_ghost_count = 0;
+#endif
 
   if (rebuildBackgroundSprite() && ensureContentSprite()) {
     blitStatic();
@@ -4488,8 +5087,7 @@ void radarDisplayRefreshAircraft() {
   // reuses these views and leaves the sign alone, so nothing changes after this.
   const bool sign_changed = refreshViewsAndSign();
 
-  const size_t curr_count = collectAircraftMarkers(s_current_aircraft_markers,
-                                                    services::adsb::kMaxAircraft);
+  const size_t curr_count = collectAircraftMarkers(s_current_aircraft_markers, kMaxMarkers);
   // Pending rects (banner, toast...) ride along with this rebuild.
   addChangedMarkerBounds(s_current_aircraft_markers, curr_count, &s_dirty);
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
