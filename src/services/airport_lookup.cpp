@@ -223,4 +223,33 @@ bool normalizeRouteCode(const char* code, char* icao_out, size_t icao_len) {
   return icao_out[0] != '\0';
 }
 
+bool displayRouteCode(const char* code, char* out, size_t out_len) {
+  if (out == nullptr || out_len == 0) {
+    return false;
+  }
+  out[0] = '\0';
+  if (code == nullptr || code[0] == '\0') {
+    return false;
+  }
+  char icao[5];
+  const char* shown = code;
+  char iata[4];
+  if (resolveToIcao(code, icao)) {
+    shown = icao;
+    for (size_t i = 0; i < data::airports::kIataCount; ++i) {
+      data::airports::IataEntry entry;
+      readIataEntryAt(i, &entry);
+      if (memcmp(entry.icao, icao, 4) == 0 && entry.iata[0] != '\0') {
+        memcpy(iata, entry.iata, 3);
+        iata[3] = '\0';
+        shown = iata;
+        break;
+      }
+    }
+  }
+  strncpy(out, shown, out_len - 1);
+  out[out_len - 1] = '\0';
+  return out[0] != '\0';
+}
+
 }  // namespace services::airport
