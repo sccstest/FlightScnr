@@ -30,6 +30,7 @@
 #include "ui/label_layout.h"
 #include "ui/look_prefs.h"
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+#include "ui/overhead_moment.h"
 #include "ui/overhead_sign.h"
 #endif
 #include "ui/plane_motion.h"
@@ -99,8 +100,9 @@ float s_display_sweep_deg = 0.0f;
 unsigned long s_last_sweep_paint_ms = 0;
 bool s_display_sweep_init = false;
 
-/** Rects one plane's drawing is diffed by (see planeDirtyRects()). */
-constexpr int kMaxPlaneRects = 2;
+/** Rects one plane's drawing is diffed by (see planeDirtyRects()): symbol, tag and
+ *  (4C, overhead moment) the look arrow. */
+constexpr int kMaxPlaneRects = 3;
 
 struct CachedAircraftMarker {
   services::adsb::Aircraft plane{};
@@ -114,7 +116,8 @@ struct CachedAircraftMarker {
   /** How the marker looks, from its view: a plane that sits still but changes color,
    *  icon, highlight or tag text must still be pushed to the panel. */
   uint16_t color = 0;
-  uint8_t look = 0;        ///< bit0 highlighted, bit1 notable, bit2 emergency
+  /** bit0 highlighted, bit1 notable, bit2 emergency, bits 3-6 overhead moment level */
+  uint8_t look = 0;
   uint32_t text_hash = 0;  ///< both tag lines
   float disp_track = 0.0f;  ///< icon heading as drawn (eases between polls on the 4C)
   /** What the plane covered as drawn (planeDirtyRects()): when it changes, these are
@@ -470,6 +473,10 @@ struct PlaneView {
    *  to the tag box corner; see "Plane parts and their bounds". 4C only. */
   aircraft_icon::Extent sym_ext{};
   aircraft_icon::Extent tag_ext{};
+  /** Overhead moment (4C): level 0 (none) .. overhead_moment::kLevels, and the screen
+   *  direction its look arrow points (0 = up, clockwise). */
+  uint8_t moment = 0;
+  float moment_arrow_deg = 0.0f;
 };
 
 using ViewArray = PlaneView[services::adsb::kMaxAircraft];
@@ -1299,18 +1306,255 @@ int symbolBoundHalfPx();
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
 /** drawMilitaryBrackets() geometry: corners at +-half from the center, strokes of half
- *  width hw and length leg. */
+ *  width hw and length leg. scale_pct follows an icon grown by its overhead moment. */
 struct BracketGeom {
   float hw;
   int half;
   int leg;
 };
 
-BracketGeom militaryBracketGeom() {
+BracketGeom militaryBracketGeom(int scale_pct = 100) {
   const float hw = ui::scf(1.1f);
   const int stroke = static_cast<int>(ceilf(hw)) + 1;
-  return BracketGeom{hw, std::min(aircraftSymbolHalfPx() + ui::sc(3), symbolBoundHalfPx() - stroke),
-                     ui::sc(8)};
+  const int half = std::min(aircraftSymbolHalfPx() + ui::sc(3), symbolBoundHalfPx() - stroke);
+  return BracketGeom{hw, scale_pct == 100 ? half : (half * scale_pct + 50) / 100, ui::sc(8)};
+}
+
+// --- Overhead moment (ui/overhead_moment) ---------------------------------------------
+// A low plane passing nearly over home grows, gets a soft light halo, and a small arrow
+// just inside the scope's edge (inside the alert ring's band, which stays as it is)
+// points the way to look. The grown icon and its halo are the symbol part (inside
+// sym_ext; the halos are painted in a pass of their own before any plane, so they
+// light the map, not the neighbours); the arrow is a third plane part
+// (momentArrowRect()). All of it steps with the moment's level (marker look bits).
+
+IntRect clampRectToScreen(IntRect r);
+
+bool momentOn() { return ui::look::enabled(ui::look::Feature::OverheadMoment); }
+
+/** Halo radius at a moment level: the grown icon's half side plus a soft margin. */
+int momentHaloRadius(uint8_t level) {
+  const int side =
+      (aircraft_symbol::fullSidePx() * overhead_moment::scalePct(level) + 50) / 100;
+  return side / 2 + ui::sc(16);
+}
+
+/** Look arrow: a slim triangle pointing out from the center, its tip just inside the
+ *  alert ring's band (or pulled in clear of the overhead sign and the sky banner).
+ *  Vertices, incenter and inradius, for one direction. */
+struct ArrowGeom {
+  float x[3];
+  float y[3];
+  float ix;
+  float iy;
+  float r_in;
+};
+
+/** Dark outline around the arrow's light core, px (reads on light and dark maps). */
+constexpr float kArrowOutlinePx = 2.5f;
+
+ArrowGeom arrowGeomAt(float deg, float tip_r) {
+  const float len = static_cast<float>(ui::sc(12));
+  const float half_w = ui::scf(6.0f);
+  const float rad = deg * 0.01745329252f;
+  const float dx = sinf(rad);  // out from the center
+  const float dy = -cosf(rad);
+  const float px = -dy;  // across
+  const float py = dx;
+  const float cx = static_cast<float>(radar::kCenterX);
+  const float cy = static_cast<float>(radar::kCenterY);
+  ArrowGeom g{};
+  g.x[0] = cx + dx * tip_r;
+  g.y[0] = cy + dy * tip_r;
+  const float bx = cx + dx * (tip_r - len);
+  const float by = cy + dy * (tip_r - len);
+  g.x[1] = bx + px * half_w;
+  g.y[1] = by + py * half_w;
+  g.x[2] = bx - px * half_w;
+  g.y[2] = by - py * half_w;
+  // Incenter: vertices weighted by the opposite sides' lengths.
+  const float a = hypotf(g.x[1] - g.x[2], g.y[1] - g.y[2]);
+  const float b = hypotf(g.x[0] - g.x[2], g.y[0] - g.y[2]);
+  const float c = hypotf(g.x[0] - g.x[1], g.y[0] - g.y[1]);
+  const float per = a + b + c;
+  g.ix = (a * g.x[0] + b * g.x[1] + c * g.x[2]) / per;
+  g.iy = (a * g.y[0] + b * g.y[1] + c * g.y[2]) / per;
+  const float s = per * 0.5f;
+  g.r_in = sqrtf((s - a) * (s - b) * (s - c) / s);
+  return g;
+}
+
+/** Every pixel the arrow can touch: the triangle grown by its outline and the half
+ *  pixel of smoothing (growing a triangle by d scales it about its incenter by
+ *  (r_in + d) / r_in), plus a pixel. */
+IntRect arrowRectOf(const ArrowGeom& g) {
+  const float k = (g.r_in + kArrowOutlinePx + 0.5f) / g.r_in;
+  float x0 = 1e9f;
+  float y0 = 1e9f;
+  float x1 = -1e9f;
+  float y1 = -1e9f;
+  for (int i = 0; i < 3; ++i) {
+    const float x = g.ix + (g.x[i] - g.ix) * k;
+    const float y = g.iy + (g.y[i] - g.iy) * k;
+    x0 = std::min(x0, x);
+    y0 = std::min(y0, y);
+    x1 = std::max(x1, x);
+    y1 = std::max(y1, y);
+  }
+  const int l = static_cast<int>(floorf(x0)) - 1;
+  const int t = static_cast<int>(floorf(y0)) - 1;
+  const int r = static_cast<int>(ceilf(x1)) + 2;
+  const int b = static_cast<int>(ceilf(y1)) + 2;
+  return IntRect(l, t, r - l, b - t);
+}
+
+/** The arrow for a direction as drawn now: at the edge, unless that lands on the
+ *  overhead sign's band or the sky banner; then moved in along its direction until it
+ *  is clear of them (the sign already names the plane, and an arrow on its bar would
+ *  read as a "more" mark). */
+ArrowGeom momentArrowGeom(float deg) {
+  int ro = 0;
+  int ri = 0;
+  alertFlashRingRadii(&ro, &ri);
+  IntRect avoid[2];
+  int n_avoid = 0;
+  IntRect band;
+  if (overheadSignBounds(&band.x, &band.y, &band.w, &band.h)) {
+    avoid[n_avoid++] = band;
+  }
+  IntRect banner;
+  IntRect marker;
+  if (ui::sky::overlayDrawBounds(&banner.x, &banner.y, &banner.w, &banner.h, &marker.x,
+                                 &marker.y, &marker.w, &marker.h) &&
+      banner.w > 0 && banner.h > 0) {
+    avoid[n_avoid++] = banner;
+  }
+  const int gap = ui::sc(4);
+  const float min_r = static_cast<float>(ui::sc(60));
+  float tip_r = static_cast<float>(ri - ui::sc(5));
+  for (;;) {
+    const ArrowGeom g = arrowGeomAt(deg, tip_r);
+    const IntRect r = arrowRectOf(g);
+    bool clear = true;
+    for (int i = 0; i < n_avoid && clear; ++i) {
+      const IntRect& a = avoid[i];
+      clear = r.x + r.w + gap <= a.x || a.x + a.w + gap <= r.x || r.y + r.h + gap <= a.y ||
+              a.y + a.h + gap <= r.y;
+    }
+    if (clear || tip_r <= min_r) {
+      return g;
+    }
+    tip_r -= 2.0f;
+  }
+}
+
+IntRect momentArrowRect(float deg) { return arrowRectOf(momentArrowGeom(deg)); }
+
+/** The look arrow at a moment level (fades in and out with it). Coverage per pixel from
+ *  the distance to the triangle's edges, so it clips like the icons. False (nothing
+ *  drawn) without a RAM target. */
+bool drawMomentArrow(float deg, uint8_t level, const hardware::RowClip* clip) {
+  uint16_t* fb = s_draw->framebuffer();
+  if (fb == nullptr || level == 0) {
+    return fb != nullptr || clip == nullptr;
+  }
+  const int fb_w = s_draw->framebufferWidth();
+  const int fb_h = s_draw->framebufferHeight();
+  const ArrowGeom g = momentArrowGeom(deg);
+  // Inward unit normal and offset of each edge: d = nx * x + ny * y + c >= 0 inside.
+  float nx[3];
+  float ny[3];
+  float nc[3];
+  for (int i = 0; i < 3; ++i) {
+    const int j = (i + 1) % 3;
+    float ex = g.x[j] - g.x[i];
+    float ey = g.y[j] - g.y[i];
+    const float len = hypotf(ex, ey);
+    ex /= len;
+    ey /= len;
+    nx[i] = -ey;
+    ny[i] = ex;
+    if (nx[i] * (g.ix - g.x[i]) + ny[i] * (g.iy - g.y[i]) < 0.0f) {
+      nx[i] = -nx[i];
+      ny[i] = -ny[i];
+    }
+    nc[i] = -(nx[i] * g.x[i] + ny[i] * g.y[i]);
+  }
+  static const uint16_t kLight = tft.color565(250, 250, 246);
+  static const uint16_t kDark = tft.color565(22, 28, 38);
+  const float fade = static_cast<float>(level) / static_cast<float>(overhead_moment::kLevels);
+  const float dark_a = 230.0f * fade;
+  const float light_a = 255.0f * fade;
+  const IntRect r = clampRectToScreen(momentArrowRect(deg));
+  hardware::ClipCursor cursor(clip);
+  for (int y = r.y; y < r.y + r.h && y < fb_h; ++y) {
+    if (y < 0) {
+      continue;
+    }
+    uint16_t* row = fb + static_cast<size_t>(y) * static_cast<size_t>(fb_w);
+    const float fy = static_cast<float>(y);
+    cursor.run(y, std::max(0, r.x), std::min(fb_w, r.x + r.w), [&](int x0, int x1) {
+      for (int x = x0; x < x1; ++x) {
+        const float fx = static_cast<float>(x);
+        float m = nx[0] * fx + ny[0] * fy + nc[0];
+        m = std::min(m, nx[1] * fx + ny[1] * fy + nc[1]);
+        m = std::min(m, nx[2] * fx + ny[2] * fy + nc[2]);
+        const float outer = m + kArrowOutlinePx + 0.5f;
+        if (outer <= 0.0f) {
+          continue;
+        }
+        const float inner = std::min(1.0f, std::max(0.0f, m + 0.5f));
+        const float cover = std::min(1.0f, outer);
+        uint16_t px = hardware::aa::blend565(kDark, row[x], static_cast<uint32_t>(cover * dark_a));
+        if (inner > 0.0f) {
+          px = hardware::aa::blend565(kLight, px, static_cast<uint32_t>(inner * light_a));
+        }
+        row[x] = px;
+      }
+    });
+  }
+  return true;
+}
+
+/** Soft light halo under a plane's icon during its moment: brightest at the center,
+ *  fading to nothing at momentHaloRadius(). Clips like the icons. False (nothing drawn)
+ *  without a RAM target. */
+bool drawMomentHalo(int cx, int cy, uint8_t level, const hardware::RowClip* clip) {
+  uint16_t* fb = s_draw->framebuffer();
+  if (fb == nullptr || level == 0) {
+    return fb != nullptr || clip == nullptr;
+  }
+  const int fb_w = s_draw->framebufferWidth();
+  const int fb_h = s_draw->framebufferHeight();
+  const int rad = momentHaloRadius(level);
+  const float r2 = static_cast<float>(rad * rad);
+  const float inv_r2 = 1.0f / r2;
+  static const uint16_t kHalo = tft.color565(255, 251, 240);
+  // Peak opacity at the center (under the icon), rising with the level.
+  const float peak =
+      200.0f * static_cast<float>(level) / static_cast<float>(overhead_moment::kLevels);
+  hardware::ClipCursor cursor(clip);
+  for (int dy = -rad; dy <= rad; ++dy) {
+    const int y = cy + dy;
+    if (y < 0 || y >= fb_h) {
+      continue;
+    }
+    const float dy2 = static_cast<float>(dy * dy);
+    const int half = static_cast<int>(sqrtf(std::max(0.0f, r2 - dy2)));
+    uint16_t* row = fb + static_cast<size_t>(y) * static_cast<size_t>(fb_w);
+    cursor.run(y, std::max(0, cx - half), std::min(fb_w, cx + half + 1), [&](int x0, int x1) {
+      for (int x = x0; x < x1; ++x) {
+        const float dx = static_cast<float>(x - cx);
+        const float q = 1.0f - (dx * dx + dy2) * inv_r2;
+        if (q <= 0.0f) {
+          continue;
+        }
+        // q^1.5: soft toward the rim, still bright where it shows around the icon.
+        row[x] = hardware::aa::blend565(kHalo, row[x], static_cast<uint32_t>(peak * q * sqrtf(q)));
+      }
+    });
+  }
+  return true;
 }
 #endif
 
@@ -1329,11 +1573,23 @@ void setSymbolExtent(PlaneView& v, const services::adsb::Aircraft& p) {
     v.sym_ext = aircraft_symbol::compactExtent(v.disp_track, &p);
     return;
   }
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  v.sym_ext =
+      aircraft_symbol::fullExtent(v.disp_track, &p, overhead_moment::scalePct(v.moment));
+  if (v.moment > 0) {
+    const int16_t r = static_cast<int16_t>(momentHaloRadius(v.moment) + 1);
+    v.sym_ext = unionExtent(v.sym_ext, aircraft_icon::Extent{static_cast<int16_t>(-r),
+                                                             static_cast<int16_t>(-r),
+                                                             static_cast<int16_t>(r + 1),
+                                                             static_cast<int16_t>(r + 1)});
+  }
+#else
   v.sym_ext = aircraft_symbol::fullExtent(v.disp_track, &p);
+#endif
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
   if (v.military) {
     // Strokes reach hw (plus a smoothed edge pixel) past the corners.
-    const BracketGeom g = militaryBracketGeom();
+    const BracketGeom g = militaryBracketGeom(overhead_moment::scalePct(v.moment));
     const int16_t r = static_cast<int16_t>(g.half + static_cast<int>(ceilf(g.hw)) + 2);
     v.sym_ext = unionExtent(v.sym_ext, aircraft_icon::Extent{static_cast<int16_t>(-r),
                                                              static_cast<int16_t>(-r),
@@ -1377,6 +1633,34 @@ void setTagExtent(PlaneView& v) {
   v.tag_ext = e;
 }
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+/** Milliseconds from now to a low pass's closest approach, from lowOverheadPass()'s
+ *  seconds after the fix and the fix's age. */
+int32_t momentClosestInMs(const services::adsb::Aircraft& p, float t_after_fix_sec) {
+  const float age = std::min(std::max(p.seen_pos_s, 0.0f), 600.0f);
+  return static_cast<int32_t>(lroundf((t_after_fix_sec - age) * 1000.0f));
+}
+
+/** Screen direction (0 = up, clockwise) from home to where the plane passes closest:
+ *  the way to look out of the window, relative to where the screen faces. A plane
+ *  passing right over home: the way it is heading. */
+float momentArrowDeg(const services::adsb::Aircraft& p, float fix_east_km, float fix_north_km,
+                     float t_after_fix_sec) {
+  const float v = p.gs_knots * 1.852f / 3600.0f;  // km/s
+  const float rad = p.track_deg * 0.01745329252f;
+  const float ce = fix_east_km + sinf(rad) * v * t_after_fix_sec;
+  const float cn = fix_north_km + cosf(rad) * v * t_after_fix_sec;
+  if (ce * ce + cn * cn < 0.25f * 0.25f) {
+    return displayTrackDeg(p.track_deg);
+  }
+  float ex = 0.0f;
+  float ny = 0.0f;
+  rotateEastNorthForFacing(ce, cn, &ex, &ny);
+  float deg = atan2f(ex, ny) * 57.2957795f;
+  return deg < 0.0f ? deg + 360.0f : deg;
+}
+#endif
+
 /**
  * Rebuild the per-plane views and place every visible tag as a set. Runs once per
  * ADS-B poll and on full rebuilds; region rebuilds (alert pulse, banner, toast)
@@ -1415,6 +1699,10 @@ void refreshPlaneViews() {
     float dy_km = 0.0f;
     float dist_km = 0.0f;
     localOffsetFromCenter(p.lat, p.lon, &dx_km, &dy_km, &dist_km);
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+    const float fix_east_km = dx_km;  // the fix, before gliding moves the plane on
+    const float fix_north_km = dy_km;
+#endif
     float track_deg = p.track_deg;
     int motion_slot = -1;
     if (smooth) {
@@ -1468,6 +1756,21 @@ void refreshPlaneViews() {
     }
 #endif
     v.notable = notable_tag != nullptr;
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+    if (inside && momentOn()) {
+      const uint32_t key = s_aircraft_label_keys[i];
+      float t_sec = 0.0f;
+      if (services::alert::lowOverheadPass(p, &t_sec)) {
+        const int32_t in_ms = momentClosestInMs(p, t_sec);
+        const float arrow = momentArrowDeg(p, fix_east_km, fix_north_km, t_sec);
+        if (overhead_moment::offer(key, in_ms, arrow, now_ms)) {
+          Serial.printf("[radar] overhead moment for %s (%s) in %ld ms, look %.0f deg\n",
+                        p.callsign, p.alt, static_cast<long>(in_ms), static_cast<double>(arrow));
+        }
+      }
+      v.moment = overhead_moment::level(key, now_ms, &v.moment_arrow_deg);
+    }
+#endif
     setSymbolExtent(v, p);
     if (inside) {
       v.text = tagText(p, notable_tag);
@@ -2387,8 +2690,9 @@ void paintClippedItem(const IntRect& bounds, DrawFn&& draw) {
 // --- Plane parts and their bounds ----------------------------------------------------
 // Bounds contract. A plane is drawn as separate parts, each by its own paint call
 // (paintClippedItem() / paintItem()) with its own rect from the functions below: the
-// symbol (icon, drop shadow, military brackets) or the rim icon, and the tag (halo and
-// text). Every pixel a part's draw code can change must lie inside its rect, for the
+// symbol (icon, drop shadow, military brackets; on the 4C an overhead moment's halo) or
+// the rim icon, the tag (halo and text), and an overhead moment's look arrow (4C).
+// Every pixel a part's draw code can change must lie inside its rect, for the
 // view as it is drawn: region rebuilds clip each part by its rect, and the glide and
 // poll diffs repaint a changed plane through its parts' old and new rects
 // (planeDirtyRects()), so a pixel drawn outside them stays behind on the panel as a
@@ -2459,6 +2763,11 @@ uint16_t viewColor(const PlaneView& v, bool pulse_on) {
   if (!v.highlighted) {
     return v.base_color;
   }
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  if (v.moment > 0 && !v.emergency) {
+    pulse_on = true;  // its overhead moment holds the highlight steady (emergencies blink)
+  }
+#endif
   if (!pulse_on) {
     return radar::kColorGrid;
   }
@@ -2480,8 +2789,8 @@ uint16_t viewColor(const PlaneView& v, bool pulse_on) {
  * red military icon alone could pass for an airliner. Inside symbolBounds():
  * setSymbolExtent() adds it.
  */
-void drawMilitaryBrackets(int cx, int cy, uint16_t color) {
-  const BracketGeom g = militaryBracketGeom();
+void drawMilitaryBrackets(int cx, int cy, uint16_t color, int scale_pct) {
+  const BracketGeom g = militaryBracketGeom(scale_pct);
   const float hw = g.hw;
   const int half = g.half;
   const int leg = g.leg;
@@ -2507,6 +2816,22 @@ void drawAircraftLayer() {
     return;
   }
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // Overhead moment halos first, under every plane: they light the map, not the
+  // neighbours. Part of their plane's symbol (inside sym_ext), painted ahead of it.
+  for (size_t d = 0; d < s_sym_order_count; ++d) {
+    const PlaneView& v = s_views[s_sym_order[d]];
+    if (v.moment == 0) {
+      continue;
+    }
+    const int r = momentHaloRadius(v.moment);
+    paintClippedItem(IntRect(v.x - r, v.y - r, 2 * r + 1, 2 * r + 1),
+                     [&](const hardware::RowClip* clip) {
+                       return drawMomentHalo(v.x, v.y, v.moment, clip);
+                     });
+  }
+#endif
+
   for (size_t d = 0; d < s_dot_order_count; ++d) {
     const PlaneView& v = s_views[s_dot_order[d]];
     paintClippedItem(dotBounds(v), [&](const hardware::RowClip* clip) {
@@ -2523,13 +2848,18 @@ void drawAircraftLayer() {
         return false;  // the brackets are strokes: they do not clip
       }
       const uint16_t color = viewColor(v, pulse_on);
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+      const int scale_pct = overhead_moment::scalePct(v.moment);
+#else
+      const int scale_pct = 100;
+#endif
       if (!aircraft_symbol::draw(*s_draw, v.x, v.y, v.disp_track, color, &planes[v.index],
-                                 clip)) {
+                                 clip, scale_pct)) {
         return false;
       }
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
       if (v.military) {
-        drawMilitaryBrackets(v.x, v.y, color);
+        drawMilitaryBrackets(v.x, v.y, color, scale_pct);
       }
 #endif
       return true;
@@ -2562,6 +2892,16 @@ void drawAircraftLayer() {
         }
       });
     }
+  }
+  // Overhead moment look arrows, over the sign (one may point down through it).
+  for (size_t d = 0; d < s_sym_order_count; ++d) {
+    const PlaneView& v = s_views[s_sym_order[d]];
+    if (v.moment == 0) {
+      continue;
+    }
+    paintClippedItem(momentArrowRect(v.moment_arrow_deg), [&](const hardware::RowClip* clip) {
+      return drawMomentArrow(v.moment_arrow_deg, v.moment, clip);
+    });
   }
 #endif
   {
@@ -3438,6 +3778,7 @@ bool rebuildContentRegion(const RegionList& region) {
   // What the self-check's full rebuild must see unchanged to be comparable.
   const bool check_pulse = services::alert::pulsePhase();
   const uint32_t check_ring = alertFlashPhase();
+  const unsigned long check_ms = millis();
 #endif
   for (int i = 0; i < region.count; ++i) {
     copyBgRegionToContent(region.rects[i]);
@@ -3482,9 +3823,11 @@ bool rebuildContentRegion(const RegionList& region) {
       }
     }
     // The alert pulse or ring blink flipping meanwhile (the checked full rebuild is
-    // slow) changes highlighted planes or the ring by design: not comparable.
-    const bool comparable =
-        services::alert::pulsePhase() == check_pulse && alertFlashPhase() == check_ring;
+    // slow) changes highlighted planes or the ring by design: not comparable. Both step
+    // every 500 ms, so a check that took that long may have seen two flips and the
+    // same phase again: not comparable either.
+    const bool comparable = services::alert::pulsePhase() == check_pulse &&
+                            alertFlashPhase() == check_ring && millis() - check_ms < 500UL;
     s_selfcheck.regions += comparable ? 1 : 0;
     s_selfcheck.region_skipped += comparable ? 0 : 1;
     if (diff != 0 && comparable) {
@@ -4024,7 +4367,8 @@ IntRect aircraftMarkerBounds(int x, int y, const label_layout::Box& tag) {
 }
 
 /** The rects a plane's drawing covers, for the dirty diff: on the 4C one per part
- *  (symbol or rim icon, then the tag), elsewhere one box around both. */
+ *  (symbol or rim icon, then the tag, then an overhead moment's look arrow), elsewhere
+ *  one box around both. */
 int planeDirtyRects(const PlaneView& v, IntRect* out) {
   if (v.beyond) {
     out[0] = clampRectToScreen(dotBounds(v));
@@ -4039,6 +4383,11 @@ int planeDirtyRects(const PlaneView& v, IntRect* out) {
   if (!v.tag_box.empty()) {
     out[n++] = clampRectToScreen(tagBounds(v));
   }
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  if (v.moment > 0) {
+    out[n++] = clampRectToScreen(momentArrowRect(v.moment_arrow_deg));
+  }
+#endif
   return n;
 }
 
@@ -4059,7 +4408,7 @@ size_t collectAircraftMarkers(CachedAircraftMarker* markers, size_t max_markers)
     marker.tag_box = v.beyond ? label_layout::Box{} : v.tag_box;
     marker.color = v.base_color;
     marker.look = static_cast<uint8_t>((v.highlighted ? 1 : 0) | (v.notable ? 2 : 0) |
-                                       (v.emergency ? 4 : 0));
+                                       (v.emergency ? 4 : 0) | ((v.moment & 0x0F) << 3));
     marker.text_hash = tagTextHash(v.text);
     marker.disp_track = v.disp_track;
     marker.rect_count = static_cast<uint8_t>(planeDirtyRects(v, marker.rects));
@@ -4236,11 +4585,63 @@ void syncLookSwitches() {
   // Turned off and on again later, planes must start from their fixes, not glide in
   // from wherever they were drawn when it went off.
   plane_motion::reset();
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  if (!momentOn()) {
+    overhead_moment::reset();
+  }
+#endif
   s_basemap_bg_stale = true;
   s_dirty.full = true;
   s_content_base_valid = false;
   s_views_valid = false;
 }
+
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+/**
+ * Overhead moments: step each plane's moment level (icon size, halo, arrow) between
+ * polls, gliding or not. Only updates the views; true when a level changed, and the
+ * caller then diffs the markers like a glide frame. Nothing to do (one call) while no
+ * moment is scheduled.
+ */
+bool momentTick(unsigned long now) {
+  if (!momentOn() || !s_views_valid) {
+    return false;
+  }
+  if (!overhead_moment::busy(static_cast<uint32_t>(now))) {
+    // The last moment may have just retired: its plane still has to step back to 0.
+    bool shown = false;
+    for (size_t s = 0; s < s_sym_order_count && !shown; ++s) {
+      shown = s_views[s_sym_order[s]].moment > 0;
+    }
+    if (!shown) {
+      return false;
+    }
+  }
+  static unsigned long s_last_ms = 0;
+  if (now - s_last_ms < 30UL) {
+    return false;
+  }
+  s_last_ms = now;
+  const services::adsb::Aircraft* planes = services::adsb::aircraftList();
+  if (planes == nullptr) {
+    return false;
+  }
+  bool changed = false;
+  for (size_t s = 0; s < s_sym_order_count; ++s) {
+    PlaneView& v = s_views[s_sym_order[s]];
+    float deg = v.moment_arrow_deg;
+    const uint8_t lv =
+        overhead_moment::level(s_aircraft_label_keys[v.index], static_cast<uint32_t>(now), &deg);
+    if (lv != v.moment) {
+      v.moment = lv;
+      v.moment_arrow_deg = deg;
+      setSymbolExtent(v, planes[v.index]);
+      changed = true;
+    }
+  }
+  return changed;
+}
+#endif
 
 /**
  * Smooth motion: every glide interval, move the planes to where they are now and
@@ -4413,7 +4814,21 @@ void radarDisplayRefreshSweep() {
 
   // Gliding planes: their old and new spots join the dirty rects of this frame.
   const uint32_t glide_t0 = micros();
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // Overhead moments step on their own clock (also with smooth motion off); a glide
+  // frame's diff covers them, else they get one of their own.
+  const bool moment_changed = momentTick(now);
+  bool glided = glideTick(now);
+  if (moment_changed && !glided && s_content_ready && s_content_base_valid && !s_dirty.full &&
+      planeViewsCurrent()) {
+    const size_t curr_count =
+        collectAircraftMarkers(s_current_aircraft_markers, services::adsb::kMaxAircraft);
+    addChangedMarkerBounds(s_current_aircraft_markers, curr_count, &s_dirty);
+    glided = true;
+  }
+#else
   const bool glided = glideTick(now);
+#endif
   const int glide_px = !glided ? 0 : s_dirty.full ? radar::kSize * radar::kSize : s_dirty.area();
 
   if (!s_dirty.empty() || !s_content_base_valid) {

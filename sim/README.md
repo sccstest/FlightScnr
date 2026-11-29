@@ -135,14 +135,18 @@ same tiles, zoom, projection, rotation and color adjustments. It writes
   photo or route.
 - `--clock-unset [SEC]` makes the clock read 1970 (an unset clock before NTP) until
   SEC seconds after start, then the PC's time; leave SEC out to keep it unset.
-- `--fake-plane SEC:TYPE:CALLSIGN:REG[:MIL[:BEARING[:MILES[:HEADING[:KNOTS[:HEX[:SQUAWK]]]]]]]`
+- `--fake-plane SEC:TYPE:CALLSIGN:REG[:MIL[:BEARING[:MILES[:HEADING[:KNOTS[:HEX[:SQUAWK[:ALT]]]]]]]]`
   (temporary test aid) adds one made-up aircraft to every adsb.fi response from SEC
   seconds on, so the notable-aircraft alarm can be tested without waiting for a real
   one. It starts MILES (default 15) from home on BEARING (default 270) and flies
-  HEADING (default 90) at KNOTS (default 240) and 6500 ft, 1 mi to the right of a
-  straight line. MIL=1 sets the military flag. Leave REG empty with `::`. HEX (6
-  characters) uses a real airframe's Mode S code, so the detail page loads its photo.
-  SQUAWK (default 4512) set to 7700 tests the emergency alert.
+  HEADING (default 90) at KNOTS (default 240) and ALT feet (default 6500), 1 mi to the
+  right of a straight line. MIL=1 sets the military flag. Leave a field empty with `::`
+  to keep its default. HEX (6 characters) uses a real airframe's Mode S code, so the
+  detail page loads its photo. SQUAWK (default 4512) set to 7700 tests the emergency
+  alert. ALT `GND` puts it on the ground (shown only when the altitude floor is off).
+  Height shadows: below 3,000 ft, 3,000-14,999, 15,000-29,999 and 30,000 up each sit
+  differently; a plane at or below 10,000 ft passing within 2 mi of home gets the
+  overhead moment, e.g. `--fake-plane 0:A320:TEST1::0:270:4:90:180:::2500`.
   Example: `--fake-plane 0:P3:NOAA42:N42RF` (a Hurricane Hunter about to pass 1 mi
   from home); `--fake-plane 0:A124:ADB3171:UR-82008:0:0:12:0:300` (a very rare type
   flying away, which alarms on first sight).

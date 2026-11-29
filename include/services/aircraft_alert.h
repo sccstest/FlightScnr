@@ -52,6 +52,12 @@ void saveHideAirlinersFromForm(const char* checkbox);
 bool hiddenOnRadar(const services::adsb::Aircraft& ac);
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+/** A low plane passing overhead by "Overhead (any)"'s rules, whatever that alert's
+ *  switch: airborne, at or below kOverheadMaxAltFt, and approachingOverhead(). *t_sec
+ *  gets the seconds from its fix to the closest approach. For the radar's overhead
+ *  moment (ui/overhead_moment). */
+bool lowOverheadPass(const services::adsb::Aircraft& ac, float* t_sec);
+
 /**
  * "Go outside and look" alarm for notable aircraft (services/notable_aircraft.h):
  * fires once per pass when one will pass within kNotableRadiusMi in the next
