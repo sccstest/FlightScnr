@@ -1869,6 +1869,19 @@ void handleInput() {
     int16_t tap_y = 0;
     if (inputConsumeScreenTap(&tap_x, &tap_y)) {
       noteSecondaryActivity();
+#if !FLIGHTSCNR_HAS_ENCODER
+      // Home button (bottom middle) first: straight back to the radar, sliding out
+      // to the right like the swipe-right "back".
+      if (ui::flightDetailHomeButtonHit(tap_x, tap_y)) {
+        ui::flightDetailShowHomePressed();
+        ui::fx::touchFeedback(tap_x, tap_y);
+        hardware::buzzerClick();
+        Serial.println("[detail] home button");
+        const ui::fx::ScreenChange fx_change(ui::fx::Transition::SlideRight);
+        returnToRadar(false, true);
+        return;
+      }
+#endif
       ui::fx::touchFeedback(tap_x, tap_y);
 #if !FLIGHTSCNR_HAS_ENCODER
       {
