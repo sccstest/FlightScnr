@@ -182,22 +182,34 @@ void drawIdleRingArc(float start_deg, float end_deg, uint16_t color) {
     return;
   }
 
-  const float gs = idleRingToGfxDeg(start_deg);
-  const float ge = idleRingToGfxDeg(end_deg);
-  // fillArc fmods to [0,360); when the sector crosses 3 o'clock, split it.
-  if (ge < gs) {
-    detailGfx().fillArc(static_cast<int16_t>(kCenterX), static_cast<int16_t>(kCenterY),
-                        static_cast<int16_t>(kIdleRingOuterR),
-                        static_cast<int16_t>(kIdleRingInnerR), gs, 360.0f, color);
-    if (ge > 0.05f) {
-      detailGfx().fillArc(static_cast<int16_t>(kCenterX), static_cast<int16_t>(kCenterY),
-                          static_cast<int16_t>(kIdleRingOuterR),
-                          static_cast<int16_t>(kIdleRingInnerR), 0.0f, ge, color);
-    }
-  } else {
-    detailGfx().fillArc(static_cast<int16_t>(kCenterX), static_cast<int16_t>(kCenterY),
-                        static_cast<int16_t>(kIdleRingOuterR),
-                        static_cast<int16_t>(kIdleRingInnerR), gs, ge, color);
+  // One call even across 3 o'clock (end < start wraps): two calls would leave a
+  // faint seam where their smoothed ends meet.
+  detailGfx().fillArc(static_cast<int16_t>(kCenterX), static_cast<int16_t>(kCenterY),
+                      static_cast<int16_t>(kIdleRingOuterR),
+                      static_cast<int16_t>(kIdleRingInnerR), idleRingToGfxDeg(start_deg),
+                      idleRingToGfxDeg(end_deg), color);
+}
+
+/**
+ * Repaint the whole rim: a hard-edged background ring, then the smoothed arc for
+ * `rem` degrees. Erasing just the depleted tip with the background colour would leave
+ * a faint outline (a smoothed edge does not cancel when drawn over again), so the
+ * rim is rebuilt each step. Unchanged parts come out pixel-identical, so the caller
+ * still only blits the angles that changed.
+ */
+void repaintIdleRing(int rem_deg, uint16_t accent) {
+  if (!s_detail_sprite_ready) {
+    return;
+  }
+  PlaneGfx& g = detailGfx();
+  const bool was_smooth = g.smooth();
+  g.setSmooth(false);
+  g.fillArc(static_cast<int16_t>(kCenterX), static_cast<int16_t>(kCenterY),
+            static_cast<int16_t>(kIdleRingOuterR), static_cast<int16_t>(kIdleRingInnerR), 0.0f,
+            360.0f, detailBg());
+  g.setSmooth(was_smooth);
+  if (rem_deg > 0) {
+    drawIdleRingArc(0.0f, static_cast<float>(rem_deg), accent);
   }
 }
 
@@ -311,12 +323,11 @@ void tickIdleCountdownRing(unsigned long now_ms) {
   }
   const int rem = idleCountdownRemainingDeg(now_ms);
   const bool want = s_idle_countdown_active && rem > 0;
-  const uint16_t bg = detailBg();
   const uint16_t accent = idleRingAccentColor();
 
   if (!want) {
     if (s_idle_ring_drawn_active && s_idle_ring_drawn_deg > 0) {
-      drawIdleRingArc(0.0f, static_cast<float>(s_idle_ring_drawn_deg), bg);
+      repaintIdleRing(0, accent);
       blitIdleRingDirty(0.0f, static_cast<float>(s_idle_ring_drawn_deg));
     }
     s_idle_ring_drawn_active = false;
@@ -325,7 +336,7 @@ void tickIdleCountdownRing(unsigned long now_ms) {
   }
 
   if (!s_idle_ring_drawn_active) {
-    drawIdleRingArc(0.0f, static_cast<float>(rem), accent);
+    repaintIdleRing(rem, accent);
     blitIdleRingDirty(0.0f, static_cast<float>(rem));
     s_idle_ring_drawn_active = true;
     s_idle_ring_drawn_deg = rem;
@@ -336,15 +347,9 @@ void tickIdleCountdownRing(unsigned long now_ms) {
     return;
   }
 
-  if (rem < s_idle_ring_drawn_deg) {
-    // Erase depleted tip of the annulus with background.
-    drawIdleRingArc(static_cast<float>(rem), static_cast<float>(s_idle_ring_drawn_deg), bg);
-    blitIdleRingDirty(static_cast<float>(rem), static_cast<float>(s_idle_ring_drawn_deg));
-  } else {
-    drawIdleRingArc(static_cast<float>(s_idle_ring_drawn_deg), static_cast<float>(rem),
-                    accent);
-    blitIdleRingDirty(static_cast<float>(s_idle_ring_drawn_deg), static_cast<float>(rem));
-  }
+  repaintIdleRing(rem, accent);
+  blitIdleRingDirty(static_cast<float>(std::min(rem, s_idle_ring_drawn_deg)),
+                    static_cast<float>(std::max(rem, s_idle_ring_drawn_deg)));
   s_idle_ring_drawn_deg = rem;
 }
 

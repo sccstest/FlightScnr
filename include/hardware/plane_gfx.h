@@ -5,6 +5,10 @@
 
 #include "hardware/aa_font.h"
 
+namespace hardware::aa {
+struct Target;
+}
+
 enum class TextDatum : uint8_t {
   TopLeft,
   TopCenter,
@@ -33,6 +37,12 @@ class PlaneGfx {
     fb_h_ = h;
   }
   Arduino_GFX* raw() const { return gfx_; }
+  /** Anti-aliased circles, arcs, triangles and wide lines on RAM targets (sprites,
+   *  offscreen canvas). On by default; panel targets always draw hard edges. Turn it
+   *  off around code that erases a shape by drawing it again in the background
+   *  colour: a smoothed edge does not cancel out that way. */
+  void setSmooth(bool on) { smooth_ = on; }
+  bool smooth() const { return smooth_; }
   /** RAM pixels this target draws into (sprites / offscreen compose), or null for a
    *  panel. Fast paths write here directly instead of going through Arduino_GFX. */
   uint16_t* framebuffer() const { return fb_; }
@@ -48,6 +58,9 @@ class PlaneGfx {
                float end_deg, uint16_t color);
   void fillTriangle(int16_t x0, int16_t y0, int16_t x1, int16_t y1, int16_t x2,
                     int16_t y2, uint16_t color);
+  /** Convex quad, corners in order; one smooth shape (no seam along a diagonal). */
+  void fillQuad(int16_t x0, int16_t y0, int16_t x1, int16_t y1, int16_t x2, int16_t y2,
+                int16_t x3, int16_t y3, uint16_t color);
   void drawLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t color);
   void drawWideLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, float half_width,
                     uint16_t color);
@@ -110,6 +123,7 @@ class PlaneGfx {
   uint16_t* fb_ = nullptr;
   int16_t fb_w_ = 0;
   int16_t fb_h_ = 0;
+  bool smooth_ = true;
 
   // Offscreen compose state (see beginOffscreen): a cached full-screen canvas
   // that temporarily replaces gfx_ so draws bypass the panel's 2x2 alignment.
@@ -120,6 +134,8 @@ class PlaneGfx {
   bool offscreen_active_ = false;
 
   bool targetUsesPixelAlign2() const;
+  /** The RAM buffer for anti-aliased shapes, or false (hard-edged Arduino_GFX). */
+  bool smoothTarget(hardware::aa::Target* out) const;
   void drawLinePixelAlign2(int16_t x0, int16_t y0, int16_t x1, int16_t y1,
                            uint16_t color);
   /** Single SPI flush to the hardware panel. */

@@ -15,6 +15,7 @@
 
 #include "Arduino_TFT.h"
 
+#include "hardware/aa_raster.h"
 #include "hardware/gfx_log.h"
 
 #include <freertos/FreeRTOS.h>
@@ -358,13 +359,34 @@ void PlaneGfx::fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t col
   }
 }
 
+bool PlaneGfx::smoothTarget(hardware::aa::Target* out) const {
+  if (!smooth_ || fb_ == nullptr || gfx_ == nullptr) {
+    return false;
+  }
+  out->px = fb_;
+  out->stride = fb_w_;
+  out->w = fb_w_;
+  out->h = fb_h_;
+  return true;
+}
+
 void PlaneGfx::fillCircle(int16_t x, int16_t y, int16_t r, uint16_t color) {
+  hardware::aa::Target t;
+  if (smoothTarget(&t)) {
+    hardware::aa::fillCircle(t, x, y, r, color);
+    return;
+  }
   if (gfx_ != nullptr) {
     gfx_->fillCircle(x, y, r, color);
   }
 }
 
 void PlaneGfx::drawCircle(int16_t x, int16_t y, int16_t r, uint16_t color) {
+  hardware::aa::Target t;
+  if (smoothTarget(&t)) {
+    hardware::aa::drawCircle(t, x, y, r, color);
+    return;
+  }
   if (gfx_ != nullptr) {
     gfx_->drawCircle(x, y, r, color);
   }
@@ -372,13 +394,65 @@ void PlaneGfx::drawCircle(int16_t x, int16_t y, int16_t r, uint16_t color) {
 
 void PlaneGfx::fillArc(int16_t x, int16_t y, int16_t r_outer, int16_t r_inner,
                        float start_deg, float end_deg, uint16_t color) {
+  hardware::aa::Target t;
+  if (smoothTarget(&t)) {
+    // Same reading of the arguments as Arduino_GFX::fillArc: radii in either order
+    // (at least 1), angles taken mod 360, end < start wraps through 3 o'clock, and
+    // equal angles after the mod (but not before) mean the whole ring.
+    if (r_outer < r_inner) {
+      std::swap(r_outer, r_inner);
+    }
+    r_outer = std::max<int16_t>(r_outer, 1);
+    r_inner = std::max<int16_t>(r_inner, 1);
+    const bool equal = fabsf(start_deg - end_deg) < 1e-6f;
+    float s = fmodf(start_deg, 360.0f);
+    float e = fmodf(end_deg, 360.0f);
+    if (s < 0.0f) {
+      s += 360.0f;
+    }
+    if (e < 0.0f) {
+      e += 360.0f;
+    }
+    float span = e - s;
+    if (!equal && fabsf(span) <= 0.0001f) {
+      span = 360.0f;
+    } else if (span < 0.0f) {
+      span += 360.0f;
+    }
+    if (span > 0.0f) {
+      hardware::aa::fillArc(t, x, y, r_outer, r_inner, s, span, color);
+    }
+    return;
+  }
   if (gfx_ != nullptr) {
     gfx_->fillArc(x, y, r_outer, r_inner, start_deg, end_deg, color);
   }
 }
 
+void PlaneGfx::fillQuad(int16_t x0, int16_t y0, int16_t x1, int16_t y1, int16_t x2,
+                        int16_t y2, int16_t x3, int16_t y3, uint16_t color) {
+  hardware::aa::Target t;
+  if (smoothTarget(&t)) {
+    const float vx[4] = {static_cast<float>(x0), static_cast<float>(x1),
+                         static_cast<float>(x2), static_cast<float>(x3)};
+    const float vy[4] = {static_cast<float>(y0), static_cast<float>(y1),
+                         static_cast<float>(y2), static_cast<float>(y3)};
+    hardware::aa::fillConvex(t, vx, vy, 4, color);
+    return;
+  }
+  if (gfx_ != nullptr) {
+    gfx_->fillTriangle(x0, y0, x1, y1, x2, y2, color);
+    gfx_->fillTriangle(x0, y0, x2, y2, x3, y3, color);
+  }
+}
+
 void PlaneGfx::fillTriangle(int16_t x0, int16_t y0, int16_t x1, int16_t y1,
                             int16_t x2, int16_t y2, uint16_t color) {
+  hardware::aa::Target t;
+  if (smoothTarget(&t)) {
+    hardware::aa::fillTriangle(t, x0, y0, x1, y1, x2, y2, color);
+    return;
+  }
   if (gfx_ != nullptr) {
     gfx_->fillTriangle(x0, y0, x1, y1, x2, y2, color);
   }
@@ -415,6 +489,11 @@ void PlaneGfx::drawLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1,
 void PlaneGfx::drawWideLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1,
                             float half_width, uint16_t color) {
   if (gfx_ == nullptr) {
+    return;
+  }
+  hardware::aa::Target t;
+  if (smoothTarget(&t)) {
+    hardware::aa::wideLine(t, x0, y0, x1, y1, half_width, color);
     return;
   }
   const int steps = std::max(1, static_cast<int>(half_width * 2.0f + 0.5f));

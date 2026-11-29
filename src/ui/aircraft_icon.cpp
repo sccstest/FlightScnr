@@ -22,6 +22,7 @@
 #else
 #include "data/aircraft_icons_lookup.h"
 #endif
+#include "hardware/aa_raster.h"
 #include "hardware/plane_gfx.h"
 #include "services/adsb_client.h"
 
@@ -29,6 +30,8 @@ namespace ui::aircraft_icon {
 namespace {
 
 constexpr float kDegToRad = 0.01745329252f;
+/** Panel targets cannot blend: edge pixels at least this covered are drawn solid. */
+constexpr uint8_t kPanelLitAlpha = 96;
 
 void normalizeType(const char* in, char* out, size_t out_len) {
   if (out_len == 0) {
@@ -235,11 +238,13 @@ namespace {
 // 30-50 of them. The lit pixels depend only on (category, size, heading), so they are
 // built once as horizontal runs and reused until evicted (LRU).
 
-/** One horizontal run of lit pixels, relative to the icon center. */
+/** One horizontal run relative to the icon center: a solid run (a == 255) or a single
+ *  edge pixel blended at coverage a, so outlines stay smooth when rotated. */
 struct Span {
   int8_t dy;
   int8_t x0;
   uint8_t len;
+  uint8_t a;
 };
 
 struct MaskEntry {
@@ -314,8 +319,34 @@ int drawSide(int base_side_px, uint16_t scale_x100) {
 /** Runs are sampled out to this offset from the center on both axes. */
 int sampleRadius(int side) { return (side + 1) / 2 + 1; }
 
-/** Build the lit runs for one (category, side, heading). Same sampling as the old
- *  per-draw loop, so the pixels are identical for the same heading. */
+/** Source alpha at a fractional source position, bilinear; 0 outside the mask. */
+float sampleAlpha(const uint8_t* alpha, float fx, float fy) {
+  const int n = data::aircraft_icons::kIconSide;
+  const int ix = static_cast<int>(floorf(fx));
+  const int iy = static_cast<int>(floorf(fy));
+  const float tx = fx - static_cast<float>(ix);
+  const float ty = fy - static_cast<float>(iy);
+  auto at = [&](int x, int y) -> float {
+    if (x < 0 || y < 0 || x >= n || y >= n) {
+      return 0.0f;
+    }
+    return static_cast<float>(
+        pgm_read_byte(&alpha[static_cast<size_t>(y) * static_cast<size_t>(n) +
+                             static_cast<size_t>(x)]));
+  };
+  const float top = at(ix, iy) + (at(ix + 1, iy) - at(ix, iy)) * tx;
+  const float bot = at(ix, iy + 1) + (at(ix + 1, iy + 1) - at(ix, iy + 1)) * tx;
+  return top + (bot - top) * ty;
+}
+
+/** Source alpha mapped to drawn coverage. The ramp starts low and saturates early so
+ *  icons keep the weight the old hard threshold gave them (thin rotor blades and
+ *  wingtips stay visible), with a soft edge instead of a stair-step. */
+constexpr float kCoverLo = 10.0f;
+constexpr float kCoverHi = 150.0f;
+
+/** Build the runs for one (category, side, heading). Each screen pixel averages four
+ *  bilinear samples of the 64 px mask (a 2x2 supersample), rotated into place. */
 void buildSpans(const uint8_t* alpha, int side, float heading_deg, SpanBuf* out) {
   out->clear();
   const float src_side = static_cast<float>(data::aircraft_icons::kIconSide);
@@ -327,48 +358,69 @@ void buildSpans(const uint8_t* alpha, int side, float heading_deg, SpanBuf* out)
   const float sin_h = sinf(rad);
   const float cos_h = cosf(rad);
   const int radius = sampleRadius(side);
+  static constexpr float kSub[2] = {-0.25f, 0.25f};
+  const int n = data::aircraft_icons::kIconSide;
+  // How far (in source pixels) a sub-sample lands from the pixel center, any rotation.
+  const float sample_reach = 0.25f * 1.41422f * inv_scale;
 
-  // Destination-space sample: every screen pixel is filled (no sparse upscale holes).
-  // Max of nearest 4 source cells keeps thin rotor strokes from sparkling under rotate.
   for (int dy = -radius; dy <= radius; ++dy) {
     int run_start = 0;
     bool in_run = false;
     for (int dx = -radius; dx <= radius + 1; ++dx) {
-      bool lit = false;
+      uint8_t a = 0;
       if (dx <= radius) {
-        // Inverse of mapLocal (screen offset → icon-local).
-        const float lx = static_cast<float>(dx) * cos_h + static_cast<float>(dy) * sin_h;
-        const float ly = -static_cast<float>(dx) * sin_h + static_cast<float>(dy) * cos_h;
-        const float ix_f = lx * inv_scale + src_half;
-        const float iy_f = ly * inv_scale + src_half;
-        const int ix0 = static_cast<int>(floorf(ix_f));
-        const int iy0 = static_cast<int>(floorf(iy_f));
-        uint8_t a = 0;
-        for (int oy = 0; oy <= 1; ++oy) {
-          for (int ox = 0; ox <= 1; ++ox) {
-            const int ix = ix0 + ox;
-            const int iy = iy0 + oy;
-            if (ix < 0 || iy < 0 || ix >= data::aircraft_icons::kIconSide ||
-                iy >= data::aircraft_icons::kIconSide) {
-              continue;
+        // Every source cell the four samples can read: all empty or all past the ramp
+        // settles the pixel exactly, so the 4-sample average runs on edge pixels only.
+        const float clx = static_cast<float>(dx) * cos_h + static_cast<float>(dy) * sin_h;
+        const float cly = -static_cast<float>(dx) * sin_h + static_cast<float>(dy) * cos_h;
+        const float cfx = clx * inv_scale + src_half;
+        const float cfy = cly * inv_scale + src_half;
+        const int ix0 = static_cast<int>(floorf(cfx - sample_reach));
+        const int ix1 = static_cast<int>(floorf(cfx + sample_reach)) + 1;
+        const int iy0 = static_cast<int>(floorf(cfy - sample_reach));
+        const int iy1 = static_cast<int>(floorf(cfy + sample_reach)) + 1;
+        uint8_t lo = 255;
+        uint8_t hi = 0;
+        for (int iy = iy0; iy <= iy1; ++iy) {
+          for (int ix = ix0; ix <= ix1; ++ix) {
+            uint8_t v = 0;
+            if (ix >= 0 && iy >= 0 && ix < n && iy < n) {
+              v = pgm_read_byte(&alpha[static_cast<size_t>(iy) * static_cast<size_t>(n) +
+                                       static_cast<size_t>(ix)]);
             }
-            const uint8_t s = pgm_read_byte(
-                &alpha[static_cast<size_t>(iy) * data::aircraft_icons::kIconSide +
-                       static_cast<size_t>(ix)]);
-            if (s > a) {
-              a = s;
-            }
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
           }
         }
-        lit = a >= data::aircraft_icons::kAlphaFloor;
+        if (static_cast<float>(lo) >= kCoverHi) {
+          a = 255;
+        } else if (static_cast<float>(hi) > kCoverLo) {
+          float sum = 0.0f;
+          for (float sy : kSub) {
+            for (float sx : kSub) {
+              const float px = static_cast<float>(dx) + sx;
+              const float py = static_cast<float>(dy) + sy;
+              // Inverse of mapLocal (screen offset -> icon-local).
+              const float lx = px * cos_h + py * sin_h;
+              const float ly = -px * sin_h + py * cos_h;
+              sum += sampleAlpha(alpha, lx * inv_scale + src_half, ly * inv_scale + src_half);
+            }
+          }
+          const float c = (sum * 0.25f - kCoverLo) / (kCoverHi - kCoverLo);
+          a = c <= 0.0f ? 0 : (c >= 1.0f ? 255 : static_cast<uint8_t>(c * 255.0f + 0.5f));
+        }
       }
-      if (lit && !in_run) {
+      const bool solid = a == 255;
+      if (solid && !in_run) {
         run_start = dx;
         in_run = true;
-      } else if (!lit && in_run) {
+      } else if (!solid && in_run) {
         out->push(Span{static_cast<int8_t>(dy), static_cast<int8_t>(run_start),
-                       static_cast<uint8_t>(dx - run_start)});
+                       static_cast<uint8_t>(dx - run_start), 255});
         in_run = false;
+      }
+      if (!solid && a >= 8) {
+        out->push(Span{static_cast<int8_t>(dy), static_cast<int8_t>(dx), 1, a});
       }
     }
   }
@@ -481,16 +533,23 @@ bool draw(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
       if (x1 > fb_w) {
         x1 = fb_w;
       }
-      if (x0 < x1) {
-        std::fill_n(fb + static_cast<size_t>(y) * static_cast<size_t>(fb_w) +
-                        static_cast<size_t>(x0),
-                    static_cast<size_t>(x1 - x0), color);
+      if (x0 >= x1) {
+        continue;
+      }
+      uint16_t* row = fb + static_cast<size_t>(y) * static_cast<size_t>(fb_w);
+      if (s.a == 255) {
+        std::fill_n(row + x0, static_cast<size_t>(x1 - x0), color);
+      } else {
+        row[x0] = hardware::aa::blend565(color, row[x0], s.a);
       }
     }
   } else if (Arduino_TFT::pixelAlign2()) {
     // Panels that snap writes to a 2x2 grid (CO5300): keep the old pixel-by-pixel
     // writes so the snapping comes out exactly as before.
     for (const Span& s : view) {
+      if (s.a < kPanelLitAlpha) {
+        continue;
+      }
       for (int i = 0; i < s.len; ++i) {
         gfx.fillRect(static_cast<int16_t>(cx + s.x0 + i), static_cast<int16_t>(cy + s.dy), 1,
                      1, color);
@@ -501,6 +560,9 @@ bool draw(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
     gfx.startWrite();  // P4 framebuffer bus: one cache write-back for the whole icon
 #endif
     for (const Span& s : view) {
+      if (s.a < kPanelLitAlpha) {
+        continue;
+      }
       gfx.fillRect(static_cast<int16_t>(cx + s.x0), static_cast<int16_t>(cy + s.dy),
                    static_cast<int16_t>(s.len), 1, color);
     }

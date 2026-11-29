@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "config.h"
+#include "hardware/aa_raster.h"
 #include "hardware/display.h"
 #include "hardware/display_font.h"
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
@@ -1020,8 +1021,8 @@ void fillThickSegment(int x0, int y0, int x1, int y1, float half_w, uint16_t col
   }
   const int nx = static_cast<int>(lroundf(-dy / len * half_w));
   const int ny = static_cast<int>(lroundf(dx / len * half_w));
-  s_draw->fillTriangle(x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, color);
-  s_draw->fillTriangle(x0 + nx, y0 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny, color);
+  s_draw->fillQuad(x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny,
+                   color);
 }
 
 /** Speaker (box + flared cone) about 2.4 * s wide, centered at (cx, cy).
@@ -1037,9 +1038,8 @@ void drawSpeakerGlyph(int cx, int cy, int s, uint16_t ink, bool muted) {
   const int bx1 = left + body_w;
   const int cx1 = bx1 + cone_w;
   s_draw->fillRect(left, cy - body_h / 2, body_w, body_h, ink);
-  s_draw->fillTriangle(bx1 - 1, cy - body_h / 2, cx1, cy - cone_h / 2, cx1, cy + cone_h / 2, ink);
-  s_draw->fillTriangle(bx1 - 1, cy - body_h / 2, cx1, cy + cone_h / 2, bx1 - 1, cy + body_h / 2,
-                       ink);
+  s_draw->fillQuad(bx1 - 1, cy - body_h / 2, cx1, cy - cone_h / 2, cx1, cy + cone_h / 2,
+                   bx1 - 1, cy + body_h / 2, ink);
   if (muted) {
     const int d = s / 2;
     const int xc = cx1 + s / 2 + ui::sc(1);
@@ -1047,13 +1047,13 @@ void drawSpeakerGlyph(int cx, int cy, int s, uint16_t ink, bool muted) {
     fillThickSegment(xc - d, cy - d, xc + d, cy + d, hw, ink);
     fillThickSegment(xc - d, cy + d, xc + d, cy - d, hw, ink);
   } else {
-    // Two sound waves right of the cone (0 deg = 3 o'clock; split so no wrap past 360).
+    // Two sound waves right of the cone (0 deg = 3 o'clock; one arc wrapping past 360,
+    // so the smoothed edge has no seam at 3 o'clock).
     const int ax = cx1 - ui::sc(1);
     const int t = ui::sc(2);
     const int radii[] = {s / 2 + t, s + t};
     for (int ro : radii) {
-      s_draw->fillArc(ax, cy, ro, ro - t, 315.0f, 359.9f, ink);
-      s_draw->fillArc(ax, cy, ro, ro - t, 0.0f, 45.0f, ink);
+      s_draw->fillArc(ax, cy, ro, ro - t, 315.0f, 45.0f, ink);
     }
   }
 }
@@ -1728,21 +1728,10 @@ void fillRadarArcDeg(int cx, int cy, int r_outer, int r_inner, float start_cw_fr
   }
   const float gs = radarArcToGfxDeg(start_cw_from_top);
   const float ge = radarArcToGfxDeg(end_cw_from_top);
-  // fillArc fmods to [0,360); split when the sector crosses 3 o'clock.
-  if (ge < gs) {
-    s_draw->fillArc(static_cast<int16_t>(cx), static_cast<int16_t>(cy),
-                    static_cast<int16_t>(r_outer), static_cast<int16_t>(r_inner), gs, 360.0f,
-                    color);
-    if (ge > 0.05f) {
-      s_draw->fillArc(static_cast<int16_t>(cx), static_cast<int16_t>(cy),
-                      static_cast<int16_t>(r_outer), static_cast<int16_t>(r_inner), 0.0f, ge,
-                      color);
-    }
-  } else {
-    s_draw->fillArc(static_cast<int16_t>(cx), static_cast<int16_t>(cy),
-                    static_cast<int16_t>(r_outer), static_cast<int16_t>(r_inner), gs, ge,
-                    color);
-  }
+  // One call even when the sector crosses 3 o'clock (end < start wraps): two calls
+  // would leave a faint seam where their smoothed ends meet.
+  s_draw->fillArc(static_cast<int16_t>(cx), static_cast<int16_t>(cy),
+                  static_cast<int16_t>(r_outer), static_cast<int16_t>(r_inner), gs, ge, color);
 }
 
 void drawDashedWideLine(int x0, int y0, int x1, int y1, float half_width, uint16_t color) {
@@ -2594,8 +2583,13 @@ void rasterSpoke(uint16_t* buf, int stride, float angle_deg, uint16_t color) {
   const float dx = static_cast<float>(ex) - ax;
   const float dy = static_cast<float>(ey) - ay;
   const float len2 = dx * dx + dy * dy;
+  // Ink out to hw from the center line, then a one-pixel soft edge: smooth at every
+  // angle. The edge stays inside sweepSpanMargin(), so erasing still covers it.
   const float hw = radar::kSweepLineHalfWidth + 0.3f;
-  const float hw2 = hw * hw;
+  const float reach = hw + 0.5f;
+  const float reach2 = reach * reach;
+  const float solid = std::max(0.0f, hw - 0.5f);
+  const float solid2 = solid * solid;
   const int one_ex[1] = {ex};
   const int one_ey[1] = {ey};
   forEachSpokeSpan(one_ex, one_ey, 1, [&](int y, int a, int b) {
@@ -2607,9 +2601,16 @@ void rasterSpoke(uint16_t* buf, int stride, float angle_deg, uint16_t color) {
       u = std::min(std::max(u, 0.0f), t_end);
       const float qx = px - u * dx;
       const float qy = py - u * dy;
-      if (qx * qx + qy * qy <= hw2) {
-        row[x] = color;
+      const float d2 = qx * qx + qy * qy;
+      if (d2 >= reach2) {
+        continue;
       }
+      if (d2 <= solid2) {
+        row[x] = color;
+        continue;
+      }
+      const float cov = reach - sqrtf(d2);
+      row[x] = hardware::aa::blend565(color, row[x], static_cast<uint32_t>(cov * 255.0f));
     }
   });
 }
