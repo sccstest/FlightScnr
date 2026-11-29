@@ -30,9 +30,16 @@ bool overlayDrawBounds(int* bx, int* by, int* bw, int* bh, int* mx, int* my, int
 /** True when a radar tap at (x, y) lands on the banner. */
 bool bannerHit(int x, int y);
 
-/** Full-screen detail page for the event the banner shows. */
+/** Full-screen detail page for the event the banner shows. Drawn into a RAM sprite
+ *  and copied to the panel in one go, so the once-a-second refresh never flashes. */
 void detailDraw();
-/** While the detail page is open: redraw once a second (countdowns). */
+/** While the detail page is open: redraw once a second (countdowns) and shrink the
+ *  auto-return ring on the rim. */
 void detailTick();
+/** Auto-return countdown shown as a ring on the rim, like the flight detail page:
+ *  full at started_ms, gone timeout_ms later (when the caller returns to the radar). */
+void detailSetCountdown(unsigned long started_ms, unsigned long timeout_ms);
+/** Free the detail page's sprite (call when leaving the page). */
+void detailRelease();
 
 }  // namespace ui::sky

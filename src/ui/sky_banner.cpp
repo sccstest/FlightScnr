@@ -2,6 +2,7 @@
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -14,6 +15,7 @@
 #include "hardware/display_font.h"
 #include "services/clock_time.h"
 #include "services/sky_events.h"
+#include "ui/radar_accent.h"
 #include "ui/radar_display.h"
 #include "ui/radar_scale.h"
 #include "ui/radar_theme.h"
@@ -254,6 +256,102 @@ bool sameState(const DrawState& a, const DrawState& b) {
 
 constexpr int kBezelInsetPx = ui::sc(10);
 
+// The page is drawn into this full-screen PSRAM sprite and pushed in one go. Drawing
+// straight to the panel showed the black clear for a moment on every once-a-second
+// refresh (tft.beginOffscreen() only works on the S3 round panels, not on the P4).
+PlaneGfxSprite s_sprite(&tft);
+bool s_sprite_ready = false;
+/** Where line() draws: the sprite while composing, the panel if the sprite failed. */
+PlaneGfx* s_g = &tft;
+
+// Auto-return ring on the rim, same look as the flight detail page's idle ring.
+constexpr int kRingOuterR = config::kDisplayWidth / 2 - 1;
+constexpr int kRingInnerR = kRingOuterR - ui::sc(4);
+constexpr float kDegToRad = 0.01745329252f;
+unsigned long s_cd_started_ms = 0;
+unsigned long s_cd_timeout_ms = 0;
+int s_ring_drawn_deg = 0;  // remaining degrees last painted (0..360)
+
+bool ensureSprite() {
+  if (s_sprite_ready) return true;
+  if (!s_sprite.createSprite(config::kDisplayWidth, config::kDisplayHeight)) {
+    Serial.println("[sky] detail sprite alloc failed");
+    return false;
+  }
+  s_sprite_ready = true;
+  return true;
+}
+
+uint16_t pageBg() { return tft.color565(0, 0, 0); }
+
+uint16_t ringColor() {
+  uint8_t r = 0, g = 0, b = 0;
+  radar::accentHighlightRgb(&r, &g, &b);
+  return tft.color565(r, g, b);
+}
+
+int ringRemainingDeg(unsigned long now_ms) {
+  if (s_cd_timeout_ms == 0) return 0;
+  const unsigned long elapsed = now_ms - s_cd_started_ms;
+  if (elapsed >= s_cd_timeout_ms) return 0;
+  const float left = 1.0f - static_cast<float>(elapsed) / static_cast<float>(s_cd_timeout_ms);
+  const int deg = static_cast<int>(lroundf(left * 360.0f));
+  return deg < 0 ? 0 : (deg > 360 ? 360 : deg);
+}
+
+/** Clockwise-from-top degrees to fillArc's (0 = 3 o'clock, clockwise). */
+float toGfxDeg(float deg) {
+  float a = deg + 270.0f;
+  while (a >= 360.0f) a -= 360.0f;
+  return a;
+}
+
+/** Ring sector [start, end] degrees clockwise from the top, into the sprite. */
+void ringArc(float start, float end, uint16_t color) {
+  if (!s_sprite_ready || end <= start + 0.05f) return;
+  PlaneGfx& g = s_sprite.gfx();
+  const int16_t cx = config::kDisplayWidth / 2;
+  const int16_t cy = config::kDisplayHeight / 2;
+  if (end - start >= 359.5f) {
+    g.fillArc(cx, cy, kRingOuterR, kRingInnerR, 0.0f, 360.0f, color);
+    return;
+  }
+  const float gs = toGfxDeg(start);
+  const float ge = toGfxDeg(end);
+  if (ge < gs) {  // crosses 3 o'clock: split
+    g.fillArc(cx, cy, kRingOuterR, kRingInnerR, gs, 360.0f, color);
+    if (ge > 0.05f) g.fillArc(cx, cy, kRingOuterR, kRingInnerR, 0.0f, ge, color);
+  } else {
+    g.fillArc(cx, cy, kRingOuterR, kRingInnerR, gs, ge, color);
+  }
+}
+
+/** Copy the part of the sprite that holds ring sector [start, end] to the panel. */
+void ringBlit(float start, float end) {
+  int x0 = config::kDisplayWidth, y0 = config::kDisplayHeight, x1 = 0, y1 = 0;
+  const int pad = kRingOuterR - kRingInnerR + 2;
+  for (float a = start;; a += 4.0f) {
+    if (a > end) a = end;
+    const float rad = a * kDegToRad;
+    const int x = config::kDisplayWidth / 2 + static_cast<int>(lroundf(sinf(rad) * kRingOuterR));
+    const int y = config::kDisplayHeight / 2 - static_cast<int>(lroundf(cosf(rad) * kRingOuterR));
+    x0 = std::min(x0, x - pad);
+    y0 = std::min(y0, y - pad);
+    x1 = std::max(x1, x + pad);
+    y1 = std::max(y1, y + pad);
+    if (a >= end) break;
+  }
+  x0 = std::max(x0, 0);
+  y0 = std::max(y0, 0);
+  x1 = std::min(x1, config::kDisplayWidth - 1);
+  y1 = std::min(y1, config::kDisplayHeight - 1);
+  if (x1 < x0 || y1 < y0) return;
+  const int16_t stride = s_sprite.width();
+  tft.blitRegionFromBuffer(static_cast<int16_t>(x0), static_cast<int16_t>(y0),
+                           static_cast<int16_t>(x1 - x0 + 1), static_cast<int16_t>(y1 - y0 + 1),
+                           s_sprite.buffer() + static_cast<size_t>(y0) * stride + x0, stride);
+}
+
 int halfWidthAt(int y, int h) {
   const int r = config::kDisplayWidth / 2 - kBezelInsetPx;
   const int dy = y + h / 2 - config::kDisplayHeight / 2;
@@ -262,22 +360,23 @@ int halfWidthAt(int y, int h) {
 }
 
 void line(const char* text, int* y, UiTextStyle st, uint16_t c, int gap = ui::sc(4)) {
-  displayFontApply(tft, st);
-  const int h = displayFontHeight(tft, st);
+  PlaneGfx& g = *s_g;
+  displayFontApply(g, st);
+  const int h = displayFontHeight(g, st);
   const int max_w = 2 * halfWidthAt(*y, h);
   char buf[72];
   strncpy(buf, text, sizeof(buf) - 1);
   buf[sizeof(buf) - 1] = '\0';
-  while (tft.textWidth(buf) > max_w && strlen(buf) > 4) {
+  while (g.textWidth(buf) > max_w && strlen(buf) > 4) {
     const size_t n = strlen(buf);
     buf[n - 4] = '.';
     buf[n - 3] = '.';
     buf[n - 2] = '.';
     buf[n - 1] = '\0';
   }
-  tft.setTextColor(c);
-  tft.setTextDatum(TextDatum::TopCenter);
-  tft.drawString(buf, config::kDisplayWidth / 2, *y);
+  g.setTextColor(c);
+  g.setTextDatum(TextDatum::TopCenter);
+  g.drawString(buf, config::kDisplayWidth / 2, *y);
   *y += h + gap;
 }
 
@@ -523,8 +622,14 @@ bool bannerHit(int x, int y) {
 }
 
 void detailDraw() {
-  tft.beginOffscreen();
-  tft.fillScreen(tft.color565(0, 0, 0));
+  const bool sprite = ensureSprite();
+  if (sprite) {
+    s_g = &s_sprite.gfx();
+  } else {
+    s_g = &tft;
+    tft.beginOffscreen();
+  }
+  s_g->fillScreen(pageBg());
   const int64_t now = nowUnix();
   const services::sky::Launch* l = services::sky::currentLaunch();
   if (s_detail_kind == EventKind::Launch && l != nullptr) {
@@ -534,16 +639,47 @@ void detailDraw() {
   }
   int y = config::kDisplayHeight - ui::sc(46);
   line("Tap to close", &y, displayFontScale(), tft.color565(120, 140, 160));
-  tft.setTextDatum(TextDatum::TopLeft);
-  tft.endOffscreen();
-  s_detail_last_ms = millis();
+  s_g->setTextDatum(TextDatum::TopLeft);
+  const unsigned long ms = millis();
+  if (sprite) {
+    s_ring_drawn_deg = ringRemainingDeg(ms);
+    ringArc(0.0f, static_cast<float>(s_ring_drawn_deg), ringColor());
+    s_sprite.pushSprite(0, 0);
+  } else {
+    tft.endOffscreen();
+  }
+  s_g = &tft;
+  s_detail_last_ms = ms;
   s_detail_last_sec = now;
 }
 
 void detailTick() {
-  if (nowUnix() != s_detail_last_sec && millis() - s_detail_last_ms >= 900) {
+  const unsigned long ms = millis();
+  if (nowUnix() != s_detail_last_sec && ms - s_detail_last_ms >= 900) {
     detailDraw();
+    return;
   }
+  // Between full redraws: erase the used-up tip of the ring and copy just that patch.
+  if (!s_sprite_ready) return;
+  const int rem = ringRemainingDeg(ms);
+  if (rem < s_ring_drawn_deg) {
+    ringArc(static_cast<float>(rem), static_cast<float>(s_ring_drawn_deg), pageBg());
+    ringBlit(static_cast<float>(rem), static_cast<float>(s_ring_drawn_deg));
+    s_ring_drawn_deg = rem;
+  }
+}
+
+void detailSetCountdown(unsigned long started_ms, unsigned long timeout_ms) {
+  s_cd_started_ms = started_ms;
+  s_cd_timeout_ms = timeout_ms;
+}
+
+void detailRelease() {
+  if (s_sprite_ready) {
+    s_sprite.deleteSprite();
+    s_sprite_ready = false;
+  }
+  s_ring_drawn_deg = 0;
 }
 
 }  // namespace ui::sky

@@ -1038,8 +1038,18 @@ void applySettingsLive() {
   Serial.println("[settings] applied live");
 }
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+/** Rocket launch / Space Station detail page: back to the radar after this long (ms). */
+constexpr unsigned long kSkyEventTimeoutMs = 30000UL;
+#endif
+
 void returnToRadar(bool from_idle_timeout = false, bool manual_navigation = false) {
   const AppScreen from_screen = g_screen;
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  if (from_screen == AppScreen::SkyEvent) {
+    ui::sky::detailRelease();
+  }
+#endif
   g_auto_idle_clock = false;
   g_hold_empty_radar = false;
   g_manual_radar_timed_visit = false;
@@ -1192,6 +1202,7 @@ void openSkyEventFromRadar() {
   g_screen = AppScreen::SkyEvent;
   g_radar_visible = false;
   noteSecondaryActivity();
+  ui::sky::detailSetCountdown(g_secondary_activity_ms, kSkyEventTimeoutMs);
   ui::sky::detailDraw();
   Serial.println("Screen: sky event");
   logNavContext("sky");
@@ -1541,8 +1552,8 @@ void tickSecondaryScreenTimeout() {
   }
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
   if (g_screen == AppScreen::SkyEvent) {
-    // Long enough to read the launch / pass details.
-    if (millis() - g_secondary_activity_ms >= 30000UL) {
+    // Long enough to read the launch / pass details; the rim ring shows the time left.
+    if (millis() - g_secondary_activity_ms >= kSkyEventTimeoutMs) {
       returnToRadar(true);
     }
     return;
@@ -2892,6 +2903,7 @@ static void loopBody() {
   services::sky::tick();
   ui::sky::tick(g_screen == AppScreen::Radar && g_radar_visible);
   if (g_screen == AppScreen::SkyEvent) {
+    ui::sky::detailSetCountdown(g_secondary_activity_ms, kSkyEventTimeoutMs);
     ui::sky::detailTick();
   }
 #endif
