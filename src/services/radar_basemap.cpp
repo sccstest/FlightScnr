@@ -32,6 +32,7 @@
 #include "services/map_center.h"
 #include "services/https_lock.h"
 #include "services/route_cache_store.h"
+#include "ui/look_prefs.h"
 #include "ui/radar_display.h"
 #include "ui/radar_scale.h"
 
@@ -93,6 +94,7 @@ constexpr size_t kSlotAlign = 128;
 struct CacheSlot {
   uint16_t* px = nullptr;
   bool valid = false;
+  bool toned = false;  // applyMapTone() ran on this decode (4C "Soft map colours")
   uint8_t mi = 0;  // coverage (miles) of the bake decoded here
   uint32_t stamp = 0;
 };
@@ -295,9 +297,22 @@ void freeCache() {
 #endif
 }
 
+/** The map tone is wanted on new decodes (4C, unless switched off under Look). */
+bool mapToneWanted() {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  return ui::look::enabled(ui::look::Feature::MapTone);
+#else
+  return false;
+#endif
+}
+
+/** A decode of `mi` made with the current tone switch. Flipping the switch makes the
+ *  next blit decode again (from the PSRAM copy of the JPEG); the other decode stays
+ *  until it is the least recently used, so flipping back is free. */
 CacheSlot* findSlot(uint8_t mi) {
+  const bool toned = mapToneWanted();
   for (CacheSlot& slot : s_slots) {
-    if (slot.valid && slot.mi == mi) {
+    if (slot.valid && slot.mi == mi && slot.toned == toned) {
       return &slot;
     }
   }
@@ -1071,9 +1086,13 @@ CacheSlot* decodeFileToSlot(const char* path, uint8_t mi) {
   }
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
   const unsigned long t_tone = millis();
-  applyMapTone(slot->px, kSlotPixels, s_meta.style);
+  slot->toned = mapToneWanted();
+  if (slot->toned) {
+    applyMapTone(slot->px, kSlotPixels, s_meta.style);
+  }
   const unsigned long tone_ms = millis() - t_tone;
 #else
+  slot->toned = false;
   const unsigned long tone_ms = 0;
 #endif
   slot->valid = true;

@@ -23,6 +23,7 @@
 #endif
 #include "services/wifi_setup.h"
 #include "ui/display_prefs.h"
+#include "ui/look_prefs.h"
 #include "ui/qr_draw.h"
 #include "ui/radar_accent.h"
 #include "ui/radar_display.h"
@@ -80,6 +81,30 @@ enum class Row : uint8_t {
 #endif
 };
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+// One on/off row per ui::look::Feature, numbered kLookRowBase + feature past the named
+// rows (unnamed values, so the switches below need no case for them).
+constexpr uint8_t kLookRowBase = 64;
+constexpr uint8_t kLookCount = static_cast<uint8_t>(ui::look::Feature::Count);
+static_assert(static_cast<uint8_t>(Row::SkyIss) < kLookRowBase &&
+                  kLookRowBase + kLookCount <= 255,
+              "look rows must not overlap the named rows");
+
+constexpr Row lookRow(ui::look::Feature f) {
+  return static_cast<Row>(kLookRowBase + static_cast<uint8_t>(f));
+}
+
+/** The look switch a row stands for; false for every other row. */
+bool lookFeatureOf(Row row, ui::look::Feature* out) {
+  const int i = static_cast<int>(row) - kLookRowBase;
+  if (i < 0 || i >= kLookCount) {
+    return false;
+  }
+  *out = static_cast<ui::look::Feature>(i);
+  return true;
+}
+#endif
+
 struct PageDef {
   ui::InfoSettingsPage page;
   const char* title;
@@ -101,6 +126,24 @@ constexpr Row kAlertRows[] = {Row::OverheadAny, Row::When,        Row::Notable, 
 constexpr Row kSoundRows[] = {Row::BeepOn, Row::BeepTone, Row::SkyLaunches, Row::SkyIss};
 constexpr Row kTimerRows[] = {Row::DetailTimeout, Row::ClockTimeout, Row::IdleClock};
 
+// Radar look switches (ui/look_prefs), grouped as on the web page: Planes + Motion,
+// Tags + Map, Screen. Every ui::look::Feature appears exactly once. Short labels go
+// last: the bottom row of a full page is the narrowest.
+using LookF = ui::look::Feature;
+constexpr Row kLookPlaneRows[] = {
+    lookRow(LookF::PlaneShadows),  lookRow(LookF::AltitudeShadows),
+    lookRow(LookF::OverheadMoment), lookRow(LookF::SmoothMotion),
+    lookRow(LookF::PlaneFades),    lookRow(LookF::HeadingLines),
+    lookRow(LookF::Trails)};
+constexpr Row kLookTagMapRows[] = {
+    lookRow(LookF::TagHalos),    lookRow(LookF::ClimbArrows), lookRow(LookF::RouteOnTags),
+    lookRow(LookF::MapTone),     lookRow(LookF::DayNightMap), lookRow(LookF::Landmarks)};
+constexpr Row kLookScreenRows[] = {lookRow(LookF::ScreenTransitions), lookRow(LookF::TapRipple),
+                                   lookRow(LookF::IdleGlow), lookRow(LookF::RimVignette)};
+static_assert(sizeof(kLookPlaneRows) + sizeof(kLookTagMapRows) + sizeof(kLookScreenRows) ==
+                  kLookCount * sizeof(Row),
+              "every look switch needs a settings row");
+
 #define FS_ROWS(a) a, static_cast<uint8_t>(sizeof(a) / sizeof(a[0]))
 const PageDef kPages[] = {
     {ui::InfoSettingsPage::Main, "Status", nullptr, 0, false},
@@ -109,6 +152,9 @@ const PageDef kPages[] = {
     {ui::InfoSettingsPage::Alerts, "Alerts", FS_ROWS(kAlertRows), false},
     {ui::InfoSettingsPage::Sound, "Sound & sky", FS_ROWS(kSoundRows), false},
     {ui::InfoSettingsPage::Timers, "Screen timers", FS_ROWS(kTimerRows), false},
+    {ui::InfoSettingsPage::LookPlanes, "Look: planes", FS_ROWS(kLookPlaneRows), false},
+    {ui::InfoSettingsPage::LookTagsMap, "Look: tags & map", FS_ROWS(kLookTagMapRows), false},
+    {ui::InfoSettingsPage::LookScreen, "Look: screen", FS_ROWS(kLookScreenRows), false},
 };
 #else
 // Knob boards: the original three option pages (compact rows, dial to adjust).
@@ -215,6 +261,13 @@ const char* timeoutText(const char* label) {
 }
 
 void formatRow(Row row, char* out, size_t len) {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  ui::look::Feature look;
+  if (lookFeatureOf(row, &look)) {
+    snprintf(out, len, "%s: %s", ui::look::label(look), onOff(ui::look::enabled(look)));
+    return;
+  }
+#endif
   switch (row) {
     case Row::Brightness:
       snprintf(out, len, "Brightness: %u%%",
@@ -337,6 +390,14 @@ void formatRow(Row row, char* out, size_t len) {
  */
 void stepRow(Row row, int8_t delta) {
   const int dir = delta > 0 ? 1 : -1;
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  ui::look::Feature look;
+  if (lookFeatureOf(row, &look)) {
+    // Saved at once; the radar rebuilds what the switch changes on its next frame.
+    ui::look::toggle(look);
+    return;
+  }
+#endif
   switch (row) {
     case Row::Brightness:
       hardware::displayBrightnessStep(static_cast<int8_t>(dir));
@@ -662,19 +723,31 @@ void drawOptionPage(const PageDef& page, const char* title, uint16_t bg, uint16_
   const ui::settings_rows::Colors colors = ui::settings_rows::defaultColors();
   const UiTextStyle row_style = displayFontBody();
   const int pitch = ui::settings_rows::rowPitch(row_style);
-  const int title_h = displayFontHeight(tft, displayFontTitle());
   const int key_h = page.type_key ? kSectionGap + displayFontHeight(tft, displayFontDetail()) : 0;
   // The last page points at clock settings (one more swipe left).
   const bool show_more_hint = (s_page_index == kPageCount - 1);
   const int hint_h = show_more_hint ? kSectionGap + displayFontHeight(tft, displayFontScale()) : 0;
-  const int block_h = title_h + kTitleGap + pitch * page.row_count + key_h + hint_h;
 
-  int y = kCenterY - block_h / 2;
-  if (y < kBezelInsetPx) {
-    y = kBezelInsetPx;
+  // A long title over a full page sits where the round face is narrow ("Look: tags &
+  // map 8/9"): it drops to the row font instead of being cut at the edge.
+  UiTextStyle title_style = displayFontTitle();
+  int title_h = 0;
+  int y = 0;
+  for (int pass = 0; pass < 2; ++pass) {
+    title_h = displayFontHeight(tft, title_style);
+    const int block_h = title_h + kTitleGap + pitch * page.row_count + key_h + hint_h;
+    y = kCenterY - block_h / 2;
+    if (y < kBezelInsetPx) {
+      y = kBezelInsetPx;
+    }
+    displayFontApply(tft, title_style);
+    if (tft.textWidth(title) <= 2 * ui::settings_rows::halfWidthForBand(y, title_h)) {
+      break;
+    }
+    title_style = row_style;
   }
 
-  displayFontApply(tft, displayFontTitle());
+  displayFontApply(tft, title_style);
   tft.setTextDatum(TextDatum::TopCenter);
   tft.setTextColor(fg, bg);
   tft.drawString(title, kCenterX, y);

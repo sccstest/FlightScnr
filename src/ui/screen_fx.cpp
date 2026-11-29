@@ -16,6 +16,7 @@
 
 #include "config.h"
 #include "hardware/display.h"
+#include "ui/look_prefs.h"
 #include "ui/ui_scale.h"
 
 #if !defined(FLIGHTSCNR_SIM)
@@ -881,6 +882,9 @@ void beginScreenChange() {
     return;
   }
   s_capturing = false;
+  if (!ui::look::enabled(ui::look::Feature::ScreenTransitions)) {
+    return;  // switched off under Look: instant switches, eased zoom included
+  }
   uint16_t* fb = panelFb();
   if (fb == nullptr || !ensureBuffer(&s_shadow, "shadow") || !ensureBuffer(&s_old, "old")) {
     return;  // no effect: the app draws straight to the panel as before
@@ -909,6 +913,9 @@ void endScreenChange(Transition kind) { endChange(false, kind, 1.0f); }
 void endZoom(float magnification) { endChange(true, Transition::Crossfade, magnification); }
 
 void touchFeedback(int16_t x, int16_t y) {
+  if (!ui::look::enabled(ui::look::Feature::TapRipple)) {
+    return;
+  }
   s_ripple.on = true;
   s_ripple.x = x;
   s_ripple.y = y;
