@@ -143,6 +143,60 @@ UiTextStyle fontSmall() {
 /** Airport codes on the route row (26 pt on the 4C). */
 UiTextStyle fontRoute() { return displayFontPickForHeight(tft, 0, 5, 5); }
 
+/**
+ * Home button (touch-only boards): a small round button at the bottom of the glass
+ * that goes straight back to the radar. It sits below the "< 1 / 5 >" line, in the
+ * middle, so the left / right halves keep stepping through the planes around it.
+ * The card is laid out above it (kHomeContentBottom); the rim ring stays clear.
+ */
+#if !FLIGHTSCNR_HAS_ENCODER
+constexpr bool kHomeButton = true;
+#else
+constexpr bool kHomeButton = false;
+#endif
+constexpr int kHomeBtnR = ui::sc(13);                               // drawn radius
+constexpr int kHomeBtnCy = config::kDisplayHeight - ui::sc(33);     // center row
+constexpr int kHomeHitR = ui::sc(26);                               // touch radius
+constexpr int kHomeContentBottom = kHomeBtnCy - kHomeBtnR - ui::sc(5);
+/** Top of the card when the button takes the bottom: sc(17) of margin (sc(22) without). */
+constexpr int kHomeContentTop = kBezelInsetPx + ui::sc(17);
+
+/** Button face: a shade lighter than the card, a thin ring, a muted house. */
+void drawHomeButton(bool pressed) {
+  if (!kHomeButton) {
+    return;
+  }
+  PlaneGfx& g = detailGfx();
+  const int16_t cx = static_cast<int16_t>(kCenterX);
+  const int16_t cy = static_cast<int16_t>(kHomeBtnCy);
+  const int16_t r = static_cast<int16_t>(kHomeBtnR);
+  const int16_t ring_w = 2;
+  // Clear the box first: the smoothed edges blend with what is under them.
+  g.fillRect(static_cast<int16_t>(cx - r - 2), static_cast<int16_t>(cy - r - 2),
+             static_cast<int16_t>(2 * r + 5), static_cast<int16_t>(2 * r + 5), detailBg());
+  const uint16_t face = pressed ? tft.color565(72, 116, 126) : tft.color565(26, 64, 74);
+  const uint16_t ring = pressed ? detailFg() : detailHint();
+  const uint16_t glyph = pressed ? detailFg() : detailMuted();
+  g.fillCircle(cx, cy, r, face);
+  g.fillArc(cx, cy, r, static_cast<int16_t>(r - ring_w), 0.0f, 360.0f, ring);
+
+  // House: roof triangle over a body with a door cut out (design px, scaled).
+  const int16_t roof_top = static_cast<int16_t>(cy - ui::sc(8));
+  const int16_t eave_y = static_cast<int16_t>(cy - ui::sc(1));
+  const int16_t eave_dx = static_cast<int16_t>(ui::sc(8));
+  g.fillTriangle(cx, roof_top, static_cast<int16_t>(cx - eave_dx), eave_y,
+                 static_cast<int16_t>(cx + eave_dx), eave_y, glyph);
+  const int16_t body_dx = static_cast<int16_t>(ui::sc(5));
+  const int16_t body_top = static_cast<int16_t>(eave_y - 1);
+  const int16_t body_bottom = static_cast<int16_t>(cy + ui::sc(7));
+  g.fillRect(static_cast<int16_t>(cx - body_dx), body_top, static_cast<int16_t>(2 * body_dx + 1),
+             static_cast<int16_t>(body_bottom - body_top), glyph);
+  const int16_t door_dx = static_cast<int16_t>(ui::sc(2));
+  const int16_t door_top = static_cast<int16_t>(cy + ui::sc(2));
+  g.fillRect(static_cast<int16_t>(cx - door_dx), door_top, static_cast<int16_t>(2 * door_dx + 1),
+             static_cast<int16_t>(body_bottom - door_top), face);
+}
+
 /** Map CW-from-top degrees to Arduino_GFX fillArc (0° = 3 o'clock, CW). */
 float idleRingToGfxDeg(float deg_cw_from_top) {
   float a = deg_cw_from_top + 270.0f;
@@ -1234,6 +1288,11 @@ void computeFlightDetailLayout(const FlightDetailStrings& s, int logo_h, int pho
   layout->photo_credit_h = photo_h > 0 ? photo_credit_h : 0;
   layout->show_airline = show_airline;
 
+  // Gaps between sections; a very tall card (under the Home button) tightens them.
+  int art_gap = kArtGap;
+  int route_gap = kRouteGap;
+  int index_gap = kIndexGap;
+
   auto place = [&](int y0, int type_lines, int failsafe_lines) -> int {
     int y = y0;
     layout->y_caption = caption ? y : -1;
@@ -1250,17 +1309,17 @@ void computeFlightDetailLayout(const FlightDetailStrings& s, int logo_h, int pho
     y += type_lines * (detail_h + kLineGap);
     y += failsafe_lines * (detail_h + kLineGap);
     if (art_h > 0) {
-      y += kArtGap - kLineGap;
+      y += art_gap - kLineGap;
       layout->y_photo = y;
       layout->y_logo = y;
       layout->y_photo_credit = y + photo_h + kPhotoCreditGap;
       y += art_h;
     }
-    y += kArtGap;
+    y += art_gap;
     layout->y_metric_label = y;
     y += small_h + kMetricLabelGap;
     layout->y_alt = y;
-    y += body_h + kRouteGap;
+    y += body_h + route_gap;
     layout->y_route = y;
     y += route_h;
     layout->y_route_city = -1;
@@ -1269,14 +1328,19 @@ void computeFlightDetailLayout(const FlightDetailStrings& s, int logo_h, int pho
       layout->y_route_city = y;
       y += small_h;
     }
-    y += kIndexGap;
+    y += index_gap;
     layout->y_index = y;
     y += small_h;
     return y - y0;
   };
 
+  // Centered on the screen; with the Home button, lifted just enough to clear it.
+  const int max_block_h = kHomeButton ? kHomeContentBottom - kHomeContentTop : kMaxBlockH;
   auto centeredTop = [&](int total_h) {
     int y0 = kCenterY - total_h / 2;
+    if (kHomeButton && y0 + total_h > kHomeContentBottom) {
+      y0 = kHomeContentBottom - total_h;
+    }
     return y0 < kBezelInsetPx ? kBezelInsetPx : y0;
   };
 
@@ -1293,14 +1357,19 @@ void computeFlightDetailLayout(const FlightDetailStrings& s, int logo_h, int pho
   }
   // Too tall for the round screen: drop optional lines until it fits. A notable
   // label stays, since it is the reason the plane is interesting.
-  if (place(0, type_lines, failsafe_lines) > kMaxBlockH) {
+  if (place(0, type_lines, failsafe_lines) > max_block_h) {
     cities = false;
   }
-  if (place(0, type_lines, failsafe_lines) > kMaxBlockH) {
+  if (place(0, type_lines, failsafe_lines) > max_block_h) {
     type_lines = 1;
   }
-  if (place(0, type_lines, failsafe_lines) > kMaxBlockH && !s.caption_notable) {
+  if (place(0, type_lines, failsafe_lines) > max_block_h && !s.caption_notable) {
     caption = false;
+  }
+  if (kHomeButton && place(0, type_lines, failsafe_lines) > max_block_h) {
+    art_gap = ui::sc(5);
+    route_gap = ui::sc(6);
+    index_gap = ui::sc(4);
   }
   layout->type_lines = type_lines;
   y0 = centeredTop(place(0, type_lines, failsafe_lines));
@@ -1624,6 +1693,7 @@ void flightDetailDraw() {
     drawCenterLine("Swipe right", &y, displayFontDetail(), detailMuted(), bg);
     drawCenterLine("for radar", &y, displayFontDetail(), detailMuted(), bg);
     detailGfx().setTextDatum(TextDatum::TopLeft);
+    drawHomeButton(false);
     paintIdleCountdownRingSprite(millis());
     pushDetailToPanel();
     if (config::kSerialTraceDebug) {
@@ -1742,6 +1812,7 @@ void flightDetailDraw() {
   }
   saveSnapshot(s, layout, airline_placeholder, route_placeholder, alternate_airline,
                alternate_route, alt_phase);
+  drawHomeButton(false);
   paintIdleCountdownRingSprite(now_ms);
   pushDetailToPanel();
   strncpy(s_last_draw_callsign, s.callsign, sizeof(s_last_draw_callsign) - 1);
@@ -1851,6 +1922,25 @@ bool flightDetailRecentlyShowedRoute(const char* callsign, unsigned long window_
     return true;
   }
   return strcmp(callsign, s_last_draw_callsign) == 0;
+}
+
+bool flightDetailHomeButtonHit(int16_t x, int16_t y) {
+  if (!kHomeButton) {
+    return false;
+  }
+  const int dx = static_cast<int>(x) - kCenterX;
+  const int dy = static_cast<int>(y) - kHomeBtnCy;
+  return dx * dx + dy * dy <= kHomeHitR * kHomeHitR;
+}
+
+void flightDetailShowHomePressed() {
+  if (!kHomeButton || !s_detail_sprite_ready) {
+    return;
+  }
+  drawHomeButton(true);
+  const int box = kHomeBtnR + 3;
+  blitDetailRegion(static_cast<int16_t>(kCenterX - box), static_cast<int16_t>(kHomeBtnCy - box),
+                   static_cast<int16_t>(2 * box + 1), static_cast<int16_t>(2 * box + 1));
 }
 
 void flightDetailSetEnrichFailsafe(bool shown) { s_enrich_failsafe = shown; }

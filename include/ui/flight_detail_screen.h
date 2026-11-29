@@ -28,6 +28,15 @@ void flightDetailSelectAtScreen(int16_t x, int16_t y);
 bool flightDetailSelectHex(const char* hex);
 #endif
 
+/**
+ * Home button at the bottom of the page (touch-only boards; always false with a dial).
+ * True when a tap at (x, y) lands on it; it takes priority over the half-page taps.
+ */
+bool flightDetailHomeButtonHit(int16_t x, int16_t y);
+
+/** Show the Home button pressed (lit) on the panel, just before leaving the page. */
+void flightDetailShowHomePressed();
+
 /** Cycle selection (+1 / -1). Returns false if no aircraft. */
 bool flightDetailCycle(int delta);
 
