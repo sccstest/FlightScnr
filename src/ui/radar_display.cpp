@@ -19,6 +19,7 @@
 #include "services/adsb_client.h"
 #include "services/aircraft_alert.h"
 #include "services/aircraft_type_lookup.h"
+#include "services/airport_landmarks.h"
 #include "services/https_lock.h"
 #include "services/radar_basemap.h"
 #include "services/rain_radar.h"
@@ -36,6 +37,7 @@
 #include "ui/radar_accent.h"
 #include "ui/radar_scale.h"
 #include "ui/radar_theme.h"
+#include "ui/screen_fx.h"
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
 #include "ui/sky_banner.h"
 #endif
@@ -231,12 +233,9 @@ void initLabelMetrics() {
 
 void initPalette() {
   const radar::AccentRgb accent = radar::accentPalette();
-  const auto bm_style = services::basemap::storedStyle();
-  const bool light_map =
-      services::basemap::wantsDisplay() &&
-      (bm_style == services::basemap::Style::Light ||
-       bm_style == services::basemap::Style::Vfr ||
-       bm_style == services::basemap::Style::Voyager);
+  // What is shown now: on the 4C the day / night map puts a dark map under a light
+  // stored style after sunset, and the dark palette goes with it.
+  const bool light_map = services::basemap::lightMapShown();
 
   if (light_map) {
     // Cream chips for compass/scale text (avoid CRT-green “black” boxes on Positron).
@@ -523,11 +522,7 @@ bool tagSitsOnLightBackground(const label_layout::Box& box) {
   if (src.averageLuma(box.x, box.y, box.w, box.h, &luma)) {
     return luma >= kTagLightBackgroundLuma;
   }
-  const auto bm_style = services::basemap::storedStyle();
-  return services::basemap::wantsDisplay() &&
-         (bm_style == services::basemap::Style::Light ||
-          bm_style == services::basemap::Style::Vfr ||
-          bm_style == services::basemap::Style::Voyager);
+  return services::basemap::lightMapShown();
 }
 
 [[maybe_unused]] uint16_t altitudeInk(const TagInk& ink, const services::adsb::Aircraft& plane) {
@@ -3160,6 +3155,148 @@ uint8_t shadowStrengthForLuma(uint8_t luma) {
 }
 #endif
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+// --- Airport labels (look switch Landmarks) ----------------------------------------
+// Small, quiet "TPA" labels with a chart-style ring for the airports in range, drawn
+// into the background sprite with the grid: they cost nothing per frame, sit under
+// the planes and tags, and move with every zoom / center / facing change (each one
+// rebuilds the background). International airports first, then military / regional,
+// nearest first within a rank; at most kMaxLandmarks, none on the rim, the "you are
+// here" dot, the grid labels (cardinals, ring distances, rain time) or each other.
+
+constexpr size_t kMaxLandmarks = 5;
+constexpr size_t kLandmarkCandidates = 16;
+
+UiTextStyle landmarkStyle(bool major) {
+  static const UiTextStyle s_major = pickTextSizeForHeight(ui::sc(8), 0, 3);
+  static const UiTextStyle s_minor = pickTextSizeForHeight(ui::sc(7), 0, 2);
+  return major ? s_major : s_minor;
+}
+
+/** Any grid-label pixel (recorded in s_label_mask) inside r. */
+bool labelMaskTouches(IntRect r) {
+  if (s_label_mask == nullptr) {
+    return false;
+  }
+  r = clampRectToScreen(r);
+  for (int y = r.y; y < r.y + r.h; ++y) {
+    const uint8_t* row = s_label_mask + static_cast<size_t>(y) * kLabelMaskStride;
+    for (int x = r.x; x < r.x + r.w; ++x) {
+      if ((row[x >> 3] & (1u << (x & 7))) != 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** r lies inside the circle of radius `rad` about the radar center. */
+bool rectInsideRadius(const IntRect& r, int rad) {
+  const int xs[2] = {r.x, r.x + r.w};
+  const int ys[2] = {r.y, r.y + r.h};
+  for (int x : xs) {
+    for (int y : ys) {
+      if (distSqFromCenter(x, y) > rad * rad) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/** r keeps at least `rad` px from the radar center (closest point of the box). */
+bool rectClearOfCenter(const IntRect& r, int rad) {
+  const int nx = std::max(r.x, std::min(radar::kCenterX, r.x + r.w));
+  const int ny = std::max(r.y, std::min(radar::kCenterY, r.y + r.h));
+  return distSqFromCenter(nx, ny) > rad * rad;
+}
+
+void drawLandmarks() {
+  initLabelMetrics();
+  const float outer_km = radar::scaleActive().label_km;
+  if (!(outer_km > 0.0f)) {
+    return;
+  }
+  const float px_per_km = static_cast<float>(radar::kGridOuterRadius) / outer_km;
+  // Labels stay well inside the ring (the cardinals and the round glass are out there).
+  const int safe_r = radar::kGridOuterRadius - ui::sc(12);
+  const int center_keep = ui::sc(15);
+  const int ring_r = ui::sc(3);
+  const int gap = ui::sc(3);
+  services::landmarks::Nearby cands[kLandmarkCandidates];
+  const size_t n = services::landmarks::collect(
+      services::map_center::latitude(), services::map_center::longitude(),
+      static_cast<float>(safe_r) / px_per_km, cands, kLandmarkCandidates);
+  IntRect placed[kMaxLandmarks];
+  size_t placed_n = 0;
+  const uint16_t* bg = s_bg.buffer();
+  for (size_t i = 0; i < n && placed_n < kMaxLandmarks; ++i) {
+    float e = 0;
+    float nn = 0;
+    rotateEastNorthForFacing(cands[i].east_km, cands[i].north_km, &e, &nn);
+    const int mx = radar::kCenterX + static_cast<int>(lroundf(e * px_per_km));
+    const int my = radar::kCenterY - static_cast<int>(lroundf(nn * px_per_km));
+    const IntRect marker{mx - ring_r - 1, my - ring_r - 1, 2 * ring_r + 3, 2 * ring_r + 3};
+    if (!rectInsideRadius(marker, safe_r) || !rectClearOfCenter(marker, center_keep)) {
+      continue;
+    }
+    const bool major = cands[i].rank >= 3;
+    displayFontApply(*s_draw, landmarkStyle(major));
+    const int tw = s_draw->textWidth(cands[i].code);
+    const int th = s_draw->fontHeight();
+    // Right of the ring, then left, above, below.
+    const IntRect boxes[4] = {
+        IntRect{mx + ring_r + gap, my - th / 2, tw, th},
+        IntRect{mx - ring_r - gap - tw, my - th / 2, tw, th},
+        IntRect{mx - tw / 2, my - ring_r - gap - th, tw, th},
+        IntRect{mx - tw / 2, my + ring_r + gap, tw, th},
+    };
+    int pick = -1;
+    for (int k = 0; k < 4 && pick < 0; ++k) {
+      const IntRect& b = boxes[k];
+      if (!rectInsideRadius(b, safe_r) || !rectClearOfCenter(b, center_keep) ||
+          labelMaskTouches(grownRect(b, ui::sc(3))) ||
+          labelMaskTouches(grownRect(marker, ui::sc(2)))) {
+        continue;
+      }
+      bool clear = true;
+      for (size_t p = 0; p < placed_n && clear; ++p) {
+        clear = !rectsOverlap(grownRect(b, ui::sc(4)), placed[p]) &&
+                !rectsOverlap(grownRect(marker, ui::sc(2)), placed[p]);
+      }
+      if (clear) {
+        pick = k;
+      }
+    }
+    if (pick < 0) {
+      continue;
+    }
+    const IntRect& box = boxes[pick];
+    // Ink by the map under the label: dark grey on light maps, light grey on dark
+    // ones. Quieter than the tags (no halo, mid contrast), lightness only.
+    uint8_t luma = 0;
+    const IntRect both = clampRectToScreen(IntRect{
+        std::min(box.x, marker.x), std::min(box.y, marker.y),
+        std::max(box.x + box.w, marker.x + marker.w) - std::min(box.x, marker.x),
+        std::max(box.y + box.h, marker.y + marker.h) - std::min(box.y, marker.y)});
+    const bool light = bg != nullptr &&
+                       s_bg.gfx().averageLuma(both.x, both.y, both.w, both.h, &luma)
+                           ? luma >= kTagLightBackgroundLuma
+                           : services::basemap::lightMapShown();
+    const uint16_t ink = light ? s_draw->color565(70, 72, 80) : s_draw->color565(200, 202, 210);
+    s_draw->fillArc(static_cast<int16_t>(mx), static_cast<int16_t>(my),
+                    static_cast<int16_t>(ring_r), static_cast<int16_t>(ring_r - ui::sc(1) - 1),
+                    0.0f, 360.0f, ink);
+    s_draw->setTextColor(ink);
+    drawGridLabelString(cands[i].code, box.x, box.y + box.h / 2, TextDatum::MiddleLeft);
+    // Each label claims its text and ring (with a margin) from the next ones.
+    placed[placed_n++] = both;
+  }
+  Serial.printf("[landmarks] %u of %u airports in range labelled\n",
+                static_cast<unsigned>(placed_n), static_cast<unsigned>(n));
+}
+#endif
+
 bool rebuildBackgroundSprite() {
   const unsigned long t0 = millis();
   if (!s_bg_ready) {
@@ -3216,6 +3353,14 @@ bool rebuildBackgroundSprite() {
       s_basemap_bg_stale = false;
     }
   }
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // Last, so they keep off every grid label already in the mask.
+  if (pixels != nullptr && ui::look::enabled(ui::look::Feature::Landmarks)) {
+    const DrawScope scope(s_bg.gfx());
+    drawLandmarks();
+    s_bg.gfx().setTextDatum(TextDatum::TopLeft);
+  }
+#endif
   s_label_mask_capture = false;
   s_content_base_valid = false;
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
@@ -4283,6 +4428,34 @@ void noteGlideCost(uint32_t us, int dirty_px) {
   s_glide_interval_ms = ivl;
 }
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+/** Day <-> night map crossfade: long enough to read as dusk falling, not a cut. */
+constexpr unsigned long kDayNightFadeMs = 2500;
+
+/**
+ * The day / night map flipped while the radar shows: rebuild the background (the
+ * other bake, the matching palette and inks) and the frame inside a screen change,
+ * then let screen_fx fade old -> new slowly. The radar keeps drawing into the new
+ * picture meanwhile, so planes and the sweep keep moving through the fade. If the
+ * map cannot be decoded right now, the stale flag retries it on a later frame
+ * (without the fade).
+ */
+void dayNightFlip() {
+  s_basemap_bg_stale = true;
+  s_content_base_valid = false;
+  if (!s_bg_ready || !s_content_ready) {
+    return;  // no frame yet: the next full draw shows the right map
+  }
+  ui::fx::beginScreenChange();
+  initPalette();
+  if (rebuildBackgroundSprite()) {
+    s_dirty.full = true;
+    rebuildAndBlitDirty();
+  }
+  ui::fx::endSlowCrossfade(kDayNightFadeMs);
+}
+#endif
+
 }  // namespace
 
 static void blitStatic() {
@@ -4318,6 +4491,11 @@ void radarDisplayRefreshSweep() {
   perfTick();
   initPalette();
   syncLookSwitches();
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  if (services::basemap::tickDayNight()) {
+    dayNightFlip();
+  }
+#endif
   {
     // The pill also follows the clock (first data arriving, planes leaving range);
     // a few checks a second is plenty.
@@ -4452,6 +4630,11 @@ void radarDisplayRefreshSweep() {
 }
 
 void radarDisplayDraw() {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // Coming back to the radar after sunset (or sunrise): the full draw below shows
+  // the right map at once, no fade.
+  services::basemap::tickDayNight();
+#endif
   initPalette();
   initLabelMetrics();
   syncLookSwitches();  // the rebuild below then draws with the current switches

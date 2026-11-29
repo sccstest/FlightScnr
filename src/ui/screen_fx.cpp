@@ -464,8 +464,12 @@ struct Anim {
   uint32_t max_us = 0;
   bool used_ppa = false;
   bool vsync = false;
+  bool slow = false;  // endSlowCrossfade(): eased in and out, ~30 frames a second
 };
 Anim s_anim;
+/** Slow crossfades (day / night map) step at ~30 fps: the change is gentle, and the
+ *  radar keeps most of each loop pass for its own drawing meanwhile. */
+constexpr unsigned long kSlowFrameGapMs = 33;
 
 struct Ripple {
   bool on = false;
@@ -700,8 +704,9 @@ void renderZoom(uint16_t* fb, float t) {
 }
 
 void renderCrossfade(uint16_t* fb, float t) {
-  // Ease-out: most of the change lands early, so the new page reads at once.
-  const float a = easeOutCubic(t);
+  // Ease-out: most of the change lands early, so the new page reads at once. A slow
+  // fade arrives here already eased (smoothstep).
+  const float a = s_anim.slow ? t : easeOutCubic(t);
 #if FS_FX_PPA
   if (s_ppa_blend != PpaState::Off) {
     const uint32_t a8 = static_cast<uint32_t>(lroundf(a * 255.0f));
@@ -757,7 +762,8 @@ void completeAnim() {
 }
 
 void tickAnim(unsigned long now) {
-  if (s_anim.last_frame_ms != 0 && now - s_anim.last_frame_ms < kMinFrameGapMs) {
+  const unsigned long gap = s_anim.slow ? kSlowFrameGapMs : kMinFrameGapMs;
+  if (s_anim.last_frame_ms != 0 && now - s_anim.last_frame_ms < gap) {
     return;
   }
   if (now - s_anim.t0 >= s_anim.dur) {
@@ -780,7 +786,8 @@ void tickAnim(unsigned long now) {
   if (s_anim.zoom) {
     renderZoom(fb, t);
   } else if (s_anim.kind == Transition::Crossfade) {
-    renderCrossfade(fb, t);
+    // Slow fades ease in and out (smoothstep): no visible start or stop.
+    renderCrossfade(fb, s_anim.slow ? t * t * (3.0f - 2.0f * t) : t);
   } else {
     renderSlide(fb, t);
   }
@@ -835,7 +842,7 @@ void tickShadow(unsigned long now) {
   s_ripple.last_frame_ms = now;
 }
 
-void endChange(bool zoom, Transition kind, float mag) {
+void endChange(bool zoom, Transition kind, float mag, unsigned long slow_ms = 0) {
   if (s_depth <= 0) {
     s_depth = 0;
     return;
@@ -866,6 +873,11 @@ void endChange(bool zoom, Transition kind, float mag) {
   s_anim.mag = mag;
   s_anim.t0 = now;
   s_anim.dur = zoom ? kZoomMs : (kind == Transition::Crossfade ? kCrossfadeMs : kSlideMs);
+  if (!zoom && slow_ms > 0) {
+    s_anim.slow = true;
+    s_anim.kind = Transition::Crossfade;
+    s_anim.dur = slow_ms;
+  }
   s_mode = Mode::Anim;
   s_last_active_ms = now;
   // A slow draw (photo decode, map swap) froze the ripple on screen; let it carry on
@@ -911,6 +923,10 @@ void beginScreenChange() {
 void endScreenChange(Transition kind) { endChange(false, kind, 1.0f); }
 
 void endZoom(float magnification) { endChange(true, Transition::Crossfade, magnification); }
+
+void endSlowCrossfade(unsigned long duration_ms) {
+  endChange(false, Transition::Crossfade, 1.0f, duration_ms);
+}
 
 void touchFeedback(int16_t x, int16_t y) {
   if (!ui::look::enabled(ui::look::Feature::TapRipple)) {

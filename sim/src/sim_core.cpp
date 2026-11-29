@@ -89,6 +89,10 @@ extern "C" bool ledcDetach(uint8_t) { return true; }
 namespace {
 double s_clock_unset_until_s = -1;  // <0: off; 0: forever
 bool s_clock_unset_parsed = false;
+// --clock-at HH:MM[xSPEED]: the clock starts at HH:MM today (PC time zone) and runs
+// SPEED times faster (default 1), e.g. 17:40x30 to watch the day / night map switch.
+__time64_t s_clock_at_base = 0;  // 0: off
+double s_clock_at_speed = 1.0;
 __time64_t simTime64(__time64_t* out) {
   if (!s_clock_unset_parsed) {
     s_clock_unset_parsed = true;
@@ -97,12 +101,35 @@ __time64_t simTime64(__time64_t* out) {
         s_clock_unset_until_s = i + 1 < __argc && __argv[i + 1][0] != '-' ? atof(__argv[i + 1]) : 0;
         printf("[sim] clock unset until %.0f s (0 = whole run)\n", s_clock_unset_until_s);
       }
+      if (strcmp(__argv[i], "--clock-at") == 0 && i + 1 < __argc) {
+        int hh = 0;
+        int mm = 0;
+        double speed = 1.0;
+        const int got = sscanf(__argv[i + 1], "%d:%dx%lf", &hh, &mm, &speed);
+        if (got >= 2) {
+          const time_t now = static_cast<time_t>(
+              std::chrono::duration_cast<std::chrono::seconds>(
+                  std::chrono::system_clock::now().time_since_epoch())
+                  .count());
+          struct tm lt {};
+          localtime_s(&lt, &now);
+          lt.tm_hour = hh;
+          lt.tm_min = mm;
+          lt.tm_sec = 0;
+          lt.tm_isdst = -1;
+          s_clock_at_base = static_cast<__time64_t>(mktime(&lt));
+          s_clock_at_speed = got >= 3 && speed > 0 ? speed : 1.0;
+          printf("[sim] clock starts at %02d:%02d local, x%.1f\n", hh, mm, s_clock_at_speed);
+        }
+      }
     }
   }
   const double up_s = static_cast<double>(millis()) / 1000.0;
   __time64_t t;
   if (s_clock_unset_until_s >= 0 && (s_clock_unset_until_s == 0 || up_s < s_clock_unset_until_s)) {
     t = static_cast<__time64_t>(up_s);
+  } else if (s_clock_at_base != 0) {
+    t = s_clock_at_base + static_cast<__time64_t>(up_s * s_clock_at_speed);
   } else {
     t = static_cast<__time64_t>(
         std::chrono::duration_cast<std::chrono::seconds>(
