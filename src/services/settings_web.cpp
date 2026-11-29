@@ -666,7 +666,8 @@ void handleSettingsPage() {
         "open (about a minute). "
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
         "It is made for the largest range, with a sharp copy for every closer zoom, so "
-        "zooming in stays crisp. "
+        "zooming in stays crisp. With <b>Day / night map</b> on (Radar look), a dark "
+        "copy for after sunset is made too (CARTO key needed). "
 #endif
         "Make it again after you change the location or facing.</p>"
         "<p class=\"hint\" id=\"bm_status\">%s</p>",
@@ -773,7 +774,10 @@ void handleSettingsPage() {
         "var gen=document.getElementById('bm_gen'),clr=document.getElementById('bm_clear');"
         "var styleEl=document.getElementById('basemap_style');"
         "var covEl=document.getElementById('basemap_coverage');"
+        // nightPass: the dark copy for the day / night map, baked right after the day set.
+        "var nightPass=false;"
         "function styleKey(){"
+        "if(nightPass)return'dark';"
         "var v=styleEl&&styleEl.value;"
         "if(v==='light')return'light';if(v==='vfr')return'vfr';"
         "if(v==='voyager')return'voyager';return'dark';}"
@@ -782,7 +786,7 @@ void handleSettingsPage() {
         "if(k==='light')return'Positron (light)';"
         "if(k==='voyager')return'Voyager';"
         "if(k==='vfr')return'VFR Sectional';"
-        "return'Dark Matter (dark)';}"
+        "return nightPass?'night (Dark Matter)':'Dark Matter (dark)';}"
         "function bakeMiles(){"
         "if(!covEl||covEl.value==='max')return maxMiles;"
         "var r=parseInt((window.fsDev||{}).range_mi,10);return r>0?r:cur0;}"
@@ -894,7 +898,8 @@ void handleSettingsPage() {
         "var blob=await new Promise(function(r){c.toBlob(r,'image/jpeg',0.88);});"
         "if(!blob)throw new Error('JPEG encode failed');"
         "var fd=new FormData();fd.append('basemap',blob,'basemap.jpg');"
-        "var q='style='+encodeURIComponent(styleKey())+'&mi='+miles+(detail?'&detail=1':'');"
+        "var q='style='+encodeURIComponent(styleKey())+'&mi='+miles+(detail?'&detail=1':'')"
+        "+(nightPass?'&night=1':'');"
         "await new Promise(function(res,rej){"
         "var x=new XMLHttpRequest();x.open('POST','/basemap/upload?'+q);"
         "x.onload=function(){if(x.status==200)res();"
@@ -909,11 +914,24 @@ void handleSettingsPage() {
         // Sharper copies for every smaller zoom preset, so zooming in stays crisp.
         "var LEVELS=[2,3,6,8,10,20,30];"
         "for(var li=0;li<LEVELS.length;li++){if(LEVELS[li]<miles)await bakeOne(LEVELS[li],true);}"
+        // Day / night map on: the same set again in Dark Matter, stored apart
+        // (/basemap_n*.jpg). A new day set has just deleted the old night set.
+        "if(wantNight()){"
+        "if(!activeCartoKey()){msg.textContent='Day map saved. The night map needs a CARTO "
+        "key: paste it above and tap Make map again.';return;}"
+        "nightPass=true;"
+        "try{await bakeOne(miles,false);"
+        "for(var ni=0;ni<LEVELS.length;ni++){if(LEVELS[ni]<miles)await bakeOne(LEVELS[ni],true);}}"
+        "finally{nightPass=false;}"
+        "msg.textContent='Day and night maps saved. The radar switches after sunset.';return;}"
 #endif
         // No page reload afterwards: that dropped any other unsaved edits. The status
         // line and the Show-map switch update from the next poll.
         "msg.textContent='Map saved. It shows on the radar now.';"
         "}"
+        // The switch's state on the page (saved or not): a dark day map needs no copy.
+        "function wantNight(){var e=document.getElementById('day_night_map');"
+        "return!!(e&&e.checked)&&styleKey()!=='dark';}"
         "function busy(on){gen.disabled=on;clr.disabled=on;window.fsBusy=on;}"
         "gen.addEventListener('click',function(){"
         "var dd=window.fsDirty||{};"
@@ -926,7 +944,8 @@ void handleSettingsPage() {
         "if(!confirm('Make the '+styleLabel()+' map around '+lat.toFixed(4)+', '+"
         "lon.toFixed(4)+' ('+miles+' mi)?\\n'"
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
-        "+'Takes about a minute. Keep this page open.'"
+        "+(wantNight()?'With a dark copy for the night. Takes about two minutes.'"
+        ":'Takes about a minute.')+' Keep this page open.'"
 #else
         "+(miles===maxMiles"
         "?'Zooming in will look softer (make it at the current range for sharper detail).'"
@@ -1969,6 +1988,12 @@ void handleBasemapUpload() {
         }
       }
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+      if (s_server->hasArg("night")) {
+        if (!services::basemap::uploadFinishNight(mi, s_server->hasArg("detail"))) {
+          s_basemap_upload_failed = true;
+        }
+        break;
+      }
       if (s_server->hasArg("detail")) {
         if (!services::basemap::uploadFinishDetail(mi)) {
           s_basemap_upload_failed = true;

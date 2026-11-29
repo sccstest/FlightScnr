@@ -24,6 +24,8 @@ param(
   [string]$Map = '',
   [int]$MapMiles = 0,
   [string]$CartoKey = '',
+  # With -Map: also bake the Dark Matter night set for the day / night map (needs -CartoKey)
+  [switch]$MapNight,
   # Separate settings/map folder, e.g. one per location: -Data sim_data_odessa
   [string]$Data = '',
   [string[]]$Extra = @()
@@ -62,6 +64,7 @@ if ($Map) {
   if ($Map -eq 'off') { $bake += '--off' } else { $bake += @('--style', $Map) }
   if ($MapMiles -gt 0) { $bake += @('--miles', "$MapMiles") }
   if ($CartoKey) { $bake += @('--carto-key', $CartoKey) }
+  if ($MapNight) { $bake += '--night' }
   if ($Data) { $bake += @('--data', (Join-Path $root $Data)) }
   if (-not [double]::IsNaN($Lat) -and -not [double]::IsNaN($Lon)) {
     $bake += @('--lat', "$Lat", '--lon', "$Lon")

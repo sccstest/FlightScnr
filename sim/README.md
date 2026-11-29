@@ -90,6 +90,10 @@ same tiles, zoom, projection, rotation and color adjustments. It writes
 
 - CARTO styles need a free key from <https://carto.com/basemaps/apikey>. Without one,
   every tile comes back as an "API KEY REQUIRED" placeholder.
+- `-MapNight` (with `-Map` and `-CartoKey`) also bakes the Dark Matter night set
+  (`basemap_n.jpg`, `basemap_n_<mi>.jpg`) for the 4C's **Day / night map** look switch,
+  as the settings page does when that switch is on. Without a night set the radar
+  dims the day map in software after dark.
 - The map covers the current range, or `-MapMiles`, plus a sharper copy for each smaller
   range preset (as the 4C's settings page does), so zooming in stays crisp. Zooming out past the baked range, moving the center, or changing Facing
   hides the map until you bake again, just like on the device.
@@ -135,6 +139,13 @@ same tiles, zoom, projection, rotation and color adjustments. It writes
   photo or route.
 - `--clock-unset [SEC]` makes the clock read 1970 (an unset clock before NTP) until
   SEC seconds after start, then the PC's time; leave SEC out to keep it unset.
+- `--clock-at HH:MM[xSPEED]` starts the clock at HH:MM today (the PC's time zone) and
+  runs it SPEED times faster (default 1). For the day / night map: the map goes dark
+  when the sun at the radar center is 3.5 deg below the horizon (about 13 min after
+  sunset in Florida) and light again at 2.5 deg below, checked every 10 s, with a
+  2.5 s crossfade while the radar shows. Example for Odessa on a late-November day:
+  `--clock-at 17:46x3` switches about 20-25 s in; `--clock-at 18:30` starts at night.
+  The `[daynight]` log line shows each switch.
 - `--fake-plane SEC:TYPE:CALLSIGN:REG[:MIL[:BEARING[:MILES[:HEADING[:KNOTS[:HEX[:SQUAWK[:VRATE[:ROUTE[:TURN]]]]]]]]]]`
   (temporary test aid) adds one made-up aircraft to every adsb.fi response from SEC
   seconds on, so the notable-aircraft alarm can be tested without waiting for a real

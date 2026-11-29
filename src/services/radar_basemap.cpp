@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 
 #include <esp_heap_caps.h>
 
@@ -32,6 +33,7 @@
 #include "services/map_center.h"
 #include "services/https_lock.h"
 #include "services/route_cache_store.h"
+#include "services/sun_position.h"
 #include "ui/look_prefs.h"
 #include "ui/radar_display.h"
 #include "ui/radar_scale.h"
@@ -49,6 +51,20 @@ constexpr char kTmpPath[] = "/basemap.tmp";
 // bake (10x at 3 mi from a 30 mi bake: very soft).
 constexpr char kDetailMaskKey[] = "lvl";
 uint8_t s_detail_mask = 0;
+
+// Day / night map (look switch DayNightMap): a second, dark set baked in the same
+// session as the day bake (same center / facing / coverage), CARTO Dark Matter.
+// /basemap_n.jpg is the main night image, /basemap_n_<mi>.jpg its sharper copies.
+// A new day bake deletes them (they would no longer line up); the page sends them
+// again right after the day set when the switch is on.
+constexpr char kNightPath[] = "/basemap_n.jpg";
+constexpr char kNightMainKey[] = "nok";
+constexpr char kNightMaskKey[] = "nlvl";
+bool s_night_main = false;      // kNightPath on flash for the current bake
+uint8_t s_night_mask = 0;       // like s_detail_mask, for the night set
+bool s_night = false;           // the night look is wanted now (sun below twilight)
+/** Re-check the sun this often (it moves ~0.25 deg a minute near the horizon). */
+constexpr unsigned long kDayNightPollMs = 10000;
 #endif
 constexpr char kStoreNs[] = "fs_basemap";
 constexpr char kEnKey[] = "en";
@@ -91,10 +107,15 @@ constexpr size_t kPsramReserveBytes = 4u * 1024u * 1024u;
 /** Slot buffers are cache-line aligned so the hardware decoder can write them. */
 constexpr size_t kSlotAlign = 128;
 
+/** Which picture a decode holds: the day bake, the night bake, or the day bake
+ *  darkened in software (night wanted but no night bake on flash). */
+enum class Look : uint8_t { Day = 0, NightBake = 1, NightDimmed = 2 };
+
 struct CacheSlot {
   uint16_t* px = nullptr;
   bool valid = false;
   bool toned = false;  // applyMapTone() ran on this decode (4C "Soft map colours")
+  Look look = Look::Day;
   uint8_t mi = 0;  // coverage (miles) of the bake decoded here
   uint32_t stamp = 0;
 };
@@ -110,7 +131,7 @@ struct RawJpeg {
   uint8_t* data = nullptr;
   size_t len = 0;
 };
-constexpr size_t kRawCacheEntries = 8;  // the main bake + one per range preset
+constexpr size_t kRawCacheEntries = 16;  // day + night: main + one per range preset
 RawJpeg s_raw[kRawCacheEntries];
 #endif
 
@@ -160,6 +181,10 @@ void detailPath(uint8_t mi, char* out, size_t len) {
   snprintf(out, len, "/basemap_%u.jpg", static_cast<unsigned>(mi));
 }
 
+void nightDetailPath(uint8_t mi, char* out, size_t len) {
+  snprintf(out, len, "/basemap_n_%u.jpg", static_cast<unsigned>(mi));
+}
+
 int rangeIndex(uint8_t mi) {
   for (size_t i = 0; i < ui::radar::kRangeMileOptionCount; ++i) {
     if (ui::radar::kRangeMileOptions[i] == mi) {
@@ -177,6 +202,30 @@ void persistDetailMask() {
   }
 }
 
+void persistNight() {
+  Preferences prefs;
+  if (prefs.begin(kStoreNs, false)) {
+    prefs.putBool(kNightMainKey, s_night_main);
+    prefs.putUChar(kNightMaskKey, s_night_mask);
+    prefs.end();
+  }
+}
+
+/** Delete the night set (a new day bake or a clear invalidates it). */
+void removeNightFiles() {
+  char path[24];
+  LittleFS.remove(kNightPath);
+  for (size_t i = 0; i < ui::radar::kRangeMileOptionCount; ++i) {
+    nightDetailPath(ui::radar::kRangeMileOptions[i], path, sizeof(path));
+    if ((s_night_mask & (1U << i)) != 0 || LittleFS.exists(path)) {
+      LittleFS.remove(path);
+    }
+  }
+  s_night_main = false;
+  s_night_mask = 0;
+  persistNight();
+}
+
 /** Delete every detail bake (a new main bake or a clear invalidates them). */
 void removeDetailFiles() {
   char path[24];
@@ -192,17 +241,18 @@ void removeDetailFiles() {
 #endif
 
 /** Bake to draw from for the live range: the smallest detail bake that still covers
- *  it, else the main one. */
-uint8_t sourceMiles(uint8_t live_mi) {
+ *  it, else the main one. `mask` = which detail files exist (day or night set). */
+uint8_t sourceMiles(uint8_t live_mi, uint8_t mask) {
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
   for (size_t i = 0; i < ui::radar::kRangeMileOptionCount; ++i) {
     const uint8_t r = ui::radar::kRangeMileOptions[i];
-    if (r >= live_mi && r < s_meta.range_miles && (s_detail_mask & (1U << i)) != 0) {
+    if (r >= live_mi && r < s_meta.range_miles && (mask & (1U << i)) != 0) {
       return r;
     }
   }
 #else
   (void)live_mi;
+  (void)mask;
 #endif
   return s_meta.range_miles;
 }
@@ -259,6 +309,21 @@ void loadPrefs() {
     }
     s_detail_mask = adopted;
   }
+  // Night set: the same re-adoption (it is deleted with every new day bake too).
+  s_night_main = false;
+  s_night_mask = prefs.getUChar(kNightMaskKey, 0);
+  if (prefs.getBool(kValidKey, false) && ensureFs()) {
+    s_night_main = LittleFS.exists(kNightPath);
+    char path[24];
+    for (size_t i = 0; i < ui::radar::kRangeMileOptionCount && i < 8; ++i) {
+      nightDetailPath(ui::radar::kRangeMileOptions[i], path, sizeof(path));
+      if ((s_night_mask & (1U << i)) == 0 && LittleFS.exists(path)) {
+        s_night_mask = static_cast<uint8_t>(s_night_mask | (1U << i));
+      }
+    }
+  } else {
+    s_night_mask = 0;
+  }
 #endif
   if (s_meta.valid) {
     s_meta.lat = prefs.getDouble(kLatKey, 0);
@@ -309,10 +374,10 @@ bool mapToneWanted() {
 /** A decode of `mi` made with the current tone switch. Flipping the switch makes the
  *  next blit decode again (from the PSRAM copy of the JPEG); the other decode stays
  *  until it is the least recently used, so flipping back is free. */
-CacheSlot* findSlot(uint8_t mi) {
+CacheSlot* findSlot(uint8_t mi, Look look) {
   const bool toned = mapToneWanted();
   for (CacheSlot& slot : s_slots) {
-    if (slot.valid && slot.mi == mi && slot.toned == toned) {
+    if (slot.valid && slot.mi == mi && slot.toned == toned && slot.look == look) {
       return &slot;
     }
   }
@@ -955,10 +1020,38 @@ void applyMapTone(uint16_t* px, size_t n, Style style) {
                                   (tone(b) >> 3));
   }
 }
+
+/**
+ * Night look without a night bake: the day map dimmed to about a third and partly
+ * desaturated, with a slight cool cast. It keeps the day map's own light / dark
+ * relations (water, parks, roads all still read), is dark enough for the dark-map
+ * palette (light tag inks, bright planes, no plane shadows) to read on it, and
+ * costs one pass per decode like the tone above. Inverting the lightness
+ * would look more like Dark Matter, but turns the white roads into black lines.
+ */
+void applyNightDim(uint16_t* px, size_t n) {
+  constexpr int32_t kSat = 150;   // x/256 of the colour kept
+  constexpr int32_t kGain = 96;   // x/256 of the lightness kept (~37%)
+  constexpr int32_t kBlue = 6;    // added to blue, taken from red
+  for (size_t i = 0; i < n; ++i) {
+    const uint32_t c = px[i];
+    const int32_t r = static_cast<int32_t>(((c >> 8) & 0xF8) | ((c >> 13) & 0x07));
+    const int32_t g = static_cast<int32_t>(((c >> 3) & 0xFC) | ((c >> 9) & 0x03));
+    const int32_t b = static_cast<int32_t>(((c << 3) & 0xF8) | ((c >> 2) & 0x07));
+    const int32_t y = (r * 77 + g * 150 + b * 29) >> 8;
+    auto dim = [&](int32_t v, int32_t shift) -> uint32_t {
+      int32_t o = y + (((v - y) * kSat) >> 8);
+      o = ((o * kGain) >> 8) + shift;
+      return static_cast<uint32_t>(o < 0 ? 0 : (o > 255 ? 255 : o));
+    };
+    px[i] = static_cast<uint16_t>(((dim(r, -kBlue / 2) & 0xF8) << 8) |
+                                  ((dim(g, 0) & 0xFC) << 3) | (dim(b, kBlue) >> 3));
+  }
+}
 #endif
 
-/** Decode the bake at `path` (coverage `mi` miles) into a cache slot. */
-CacheSlot* decodeFileToSlot(const char* path, uint8_t mi) {
+/** Decode the bake at `path` (coverage `mi` miles) into a cache slot, as `look`. */
+CacheSlot* decodeFileToSlot(const char* path, uint8_t mi, Look look) {
   const unsigned long t0 = millis();
   uint8_t* jpeg = nullptr;
   size_t len = 0;
@@ -1088,13 +1181,18 @@ CacheSlot* decodeFileToSlot(const char* path, uint8_t mi) {
   const unsigned long t_tone = millis();
   slot->toned = mapToneWanted();
   if (slot->toned) {
-    applyMapTone(slot->px, kSlotPixels, s_meta.style);
+    // The night bake is Dark Matter, which the tone leaves as baked.
+    applyMapTone(slot->px, kSlotPixels, look == Look::NightBake ? Style::Dark : s_meta.style);
+  }
+  if (look == Look::NightDimmed) {
+    applyNightDim(slot->px, kSlotPixels);
   }
   const unsigned long tone_ms = millis() - t_tone;
 #else
   slot->toned = false;
   const unsigned long tone_ms = 0;
 #endif
+  slot->look = look;
   slot->valid = true;
   slot->mi = mi;
   slot->stamp = ++s_slot_clock;
@@ -1451,6 +1549,65 @@ Style storedStyle() {
              : Style::Dark;
 }
 
+Style displayedStyle() {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  if (nightShown()) {
+    return Style::Dark;
+  }
+#endif
+  return storedStyle();
+}
+
+bool lightMapShown() {
+  if (!wantsDisplay()) {
+    return false;
+  }
+  const Style st = displayedStyle();
+  return st == Style::Light || st == Style::Vfr || st == Style::Voyager;
+}
+
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+bool nightShown() { return s_night && s_meta.valid && s_meta.style != Style::Dark; }
+
+bool hasNightBake() { return s_meta.valid && s_night_main; }
+
+bool tickDayNight() {
+  static bool s_evaluated = false;
+  static uint32_t s_rev = 0;
+  static unsigned long s_last_ms = 0;
+  const unsigned long now_ms = millis();
+  const uint32_t rev = ui::look::revision();
+  if (s_evaluated && rev == s_rev && now_ms - s_last_ms < kDayNightPollMs) {
+    return false;
+  }
+  s_evaluated = true;
+  s_rev = rev;
+  s_last_ms = now_ms;
+  bool want = s_night;
+  double elev = 0;
+  if (!ui::look::enabled(ui::look::Feature::DayNightMap)) {
+    want = false;
+  } else {
+    const time_t t = time(nullptr);
+    // Before the clock is set (no NTP yet) keep whatever shows: day after a boot.
+    if (t >= 1600000000) {
+      elev = sun::elevationDeg(services::map_center::latitude(),
+                               services::map_center::longitude(), static_cast<int64_t>(t));
+      want = sun::nightWithHysteresis(elev, s_night);
+    }
+  }
+  if (want == s_night) {
+    return false;
+  }
+  const bool was_shown = nightShown();
+  s_night = want;
+  Serial.printf("[daynight] %s (sun %.1f deg, night bake %s)\n", want ? "night" : "day", elev,
+                s_night_main ? "on flash" : "missing: dimmed day map");
+  // Only a change of what is drawn needs a redraw (a Dark Matter day map has none).
+  return was_shown != nightShown();
+}
+#endif
+
 bool wantsDisplay() {
   return s_enabled && s_meta.valid && metaMatchesLive() && filePresent();
 }
@@ -1517,8 +1674,19 @@ bool blitRgb565(uint16_t* dst, int w, int h) {
     return false;
   }
   const uint8_t live_mi = ui::radar::scaleActiveMiles();
-  const uint8_t baked_mi = sourceMiles(live_mi);
-  CacheSlot* slot = findSlot(baked_mi);
+  Look look = Look::Day;
+  uint8_t mask = 0;
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  mask = s_detail_mask;
+  if (nightShown()) {
+    look = s_night_main ? Look::NightBake : Look::NightDimmed;
+    if (look == Look::NightBake) {
+      mask = s_night_mask;
+    }
+  }
+#endif
+  const uint8_t baked_mi = sourceMiles(live_mi, mask);
+  CacheSlot* slot = findSlot(baked_mi, look);
   if (slot == nullptr) {
     // Never decode on the radar stall path while TLS is active / heap is low â€”
     // JPEGDEC blocked the loop for ~18s in the field and left max_blk wedged.
@@ -1530,20 +1698,42 @@ bool blitRgb565(uint16_t* dst, int w, int h) {
     }
     const char* path = kPath;
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+    const bool night_set = look == Look::NightBake;
+    if (night_set) {
+      path = kNightPath;
+    }
     char detail[24];
     if (baked_mi != s_meta.range_miles) {
-      detailPath(baked_mi, detail, sizeof(detail));
+      if (night_set) {
+        nightDetailPath(baked_mi, detail, sizeof(detail));
+      } else {
+        detailPath(baked_mi, detail, sizeof(detail));
+      }
       path = detail;
     }
 #endif
-    slot = decodeFileToSlot(path, baked_mi);
+    slot = decodeFileToSlot(path, baked_mi, look);
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
-    static uint8_t s_detail_fails[8] = {};
+    // [set][range index]; [1][7] counts failures of the night main image.
+    static uint8_t s_detail_fails[2][8] = {};
     const int fail_idx = rangeIndex(baked_mi);
+    uint8_t* fails = s_detail_fails[night_set ? 1 : 0];
 #endif
     if (slot == nullptr) {
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
-      if (path != kPath && fail_idx >= 0 && fail_idx < 8) {
+      if (path == kNightPath) {
+        // The night image is gone or keeps failing: the dimmed day map stands in.
+        const bool missing = !ensureFs() || !LittleFS.exists(kNightPath);
+        if (missing || ++fails[7] >= 3) {
+          fails[7] = 0;
+          s_night_main = false;
+          if (missing) {
+            persistNight();
+          }
+          Serial.printf("[basemap] night bake %s\n",
+                        missing ? "missing: forgotten" : "failing: skipped until restart");
+        }
+      } else if (path != kPath && fail_idx >= 0 && fail_idx < 7) {
         // Missing or repeatedly bad detail bake: forget it so the next frame uses the
         // main one. A one-off failure (a passing memory shortage) keeps it: dropping
         // the bit is saved to flash, which disabled a good bake until the next Make map.
@@ -1551,13 +1741,19 @@ bool blitRgb565(uint16_t* dst, int w, int h) {
         // bake until the next restart (RAM only): a bad read once switched off a good
         // 6 mi bake permanently.
         const bool missing = !ensureFs() || !LittleFS.exists(path);
-        if (missing || ++s_detail_fails[fail_idx] >= 3) {
-          s_detail_fails[fail_idx] = 0;
-          s_detail_mask = static_cast<uint8_t>(s_detail_mask & ~(1U << fail_idx));
+        if (missing || ++fails[fail_idx] >= 3) {
+          fails[fail_idx] = 0;
+          uint8_t& set_mask = night_set ? s_night_mask : s_detail_mask;
+          set_mask = static_cast<uint8_t>(set_mask & ~(1U << fail_idx));
           if (missing) {
-            persistDetailMask();
+            if (night_set) {
+              persistNight();
+            } else {
+              persistDetailMask();
+            }
           }
-          Serial.printf("[basemap] detail bake %u mi %s\n", static_cast<unsigned>(baked_mi),
+          Serial.printf("[basemap] %sdetail bake %u mi %s\n", night_set ? "night " : "",
+                        static_cast<unsigned>(baked_mi),
                         missing ? "missing: forgotten" : "failing: skipped until restart");
         }
       }
@@ -1565,8 +1761,10 @@ bool blitRgb565(uint16_t* dst, int w, int h) {
       return false;
     }
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
-    if (fail_idx >= 0 && fail_idx < 8) {
-      s_detail_fails[fail_idx] = 0;
+    if (path == kNightPath) {
+      fails[7] = 0;
+    } else if (fail_idx >= 0 && fail_idx < 7) {
+      fails[fail_idx] = 0;
     }
 #endif
   } else {
@@ -1616,6 +1814,14 @@ void statusText(char* buf, size_t len) {
   } else if (s_meta.style == Style::Voyager) {
     style_name = "voyager";
   }
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  char day_night[64];
+  if (s_meta.style != Style::Dark && ui::look::enabled(ui::look::Feature::DayNightMap)) {
+    snprintf(day_night, sizeof(day_night), "%s, %s at night", style_name,
+             s_night_main ? "dark map" : "dimmed (no night map yet)");
+    style_name = day_night;
+  }
+#endif
   if (!metaMatchesLive()) {
     const uint8_t live_mi = ui::radar::scaleActiveMiles();
     if (live_mi > s_meta.range_miles) {
@@ -1728,6 +1934,7 @@ bool uploadFinish(size_t total_bytes, Style style, uint8_t range_miles) {
   noteFilePresent();
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
   removeDetailFiles();  // they belong to the previous bake; the page re-sends them
+  removeNightFiles();   // so does the night set (sent after the day set)
 #endif
   s_meta.lat = services::map_center::latitude();
   s_meta.lon = services::map_center::longitude();
@@ -1806,6 +2013,51 @@ bool uploadFinishDetail(uint8_t range_miles) {
   ui::radarDisplayInvalidateBasemap();
   return true;
 }
+
+bool uploadFinishNight(uint8_t range_miles, bool detail) {
+  if (!s_upload_active || s_upload_failed || !s_upload) {
+    uploadAbort();
+    return false;
+  }
+  s_upload.close();
+  s_upload_active = false;
+  const int idx = rangeIndex(range_miles);
+  // The night set lines up with the day bake already on flash (same session):
+  // its main image has the day bake's coverage, the detail copies smaller ranges.
+  const bool fits = s_meta.valid && idx >= 0 &&
+                    (detail ? range_miles < s_meta.range_miles
+                            : range_miles == s_meta.range_miles);
+  if (s_upload_bytes < 64 || !fits) {
+    LittleFS.remove(kTmpPath);
+    return false;
+  }
+  char path[24];
+  if (detail) {
+    nightDetailPath(range_miles, path, sizeof(path));
+  } else {
+    strncpy(path, kNightPath, sizeof(path) - 1);
+    path[sizeof(path) - 1] = '\0';
+  }
+  LittleFS.remove(path);
+  if (!LittleFS.rename(kTmpPath, path)) {
+    LittleFS.remove(kTmpPath);
+    return false;
+  }
+  if (detail) {
+    s_night_mask = static_cast<uint8_t>(s_night_mask | (1U << idx));
+  } else {
+    s_night_main = true;
+  }
+  persistNight();
+  freeCache();
+  Serial.printf("[basemap] night %s %u mi saved (%u bytes, mask 0x%02X)\n",
+                detail ? "detail" : "main", static_cast<unsigned>(range_miles),
+                static_cast<unsigned>(s_upload_bytes), static_cast<unsigned>(s_night_mask));
+  if (nightShown()) {
+    ui::radarDisplayInvalidateBasemap();
+  }
+  return true;
+}
 #endif
 
 void uploadAbort() {
@@ -1828,6 +2080,7 @@ bool clear() {
   LittleFS.remove(kTmpPath);
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
   removeDetailFiles();
+  removeNightFiles();
 #endif
   noteFileAbsent();
   s_meta = {};

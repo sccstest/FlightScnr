@@ -41,6 +41,10 @@ void endScreenChange(Transition kind);
  * takes over. magnification = old range / new range (> 1 zooms in).
  */
 void endZoom(float magnification);
+/** Finish the change with a slow, eased crossfade of `duration_ms` (the day / night
+ *  map). The app keeps drawing meanwhile: moving planes show up live in the new
+ *  picture. Switched off with ScreenTransitions like every other effect. */
+void endSlowCrossfade(unsigned long duration_ms);
 /** Soft expanding ripple at a touch that triggered an action (panel pixels). */
 void touchFeedback(int16_t x, int16_t y);
 /** Jump any running effect to its final picture and hand the panel back. */
@@ -55,6 +59,7 @@ bool busy();
 inline void beginScreenChange() {}
 inline void endScreenChange(Transition) {}
 inline void endZoom(float) {}
+inline void endSlowCrossfade(unsigned long) {}
 inline void touchFeedback(int16_t, int16_t) {}
 inline void finishNow() {}
 inline void tick() {}

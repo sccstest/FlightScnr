@@ -69,6 +69,27 @@ Style storedStyle();
 /** True when enabled + valid bake should appear under the radar. */
 bool wantsDisplay();
 
+/** Style of the picture blitRgb565() paints now: the stored style by day, Dark while
+ *  the night look shows (4C day / night map). */
+Style displayedStyle();
+/** A light map (Positron, Voyager, VFR) is under the radar right now. */
+bool lightMapShown();
+
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+/**
+ * Day / night map (look switch DayNightMap): re-check the sun at the map center (at
+ * most every 10 s, and at once after a look switch changed). True when the picture
+ * to show flipped; the radar then redraws its background with a slow crossfade.
+ * Night starts part-way through civil twilight (services/sun_position.h).
+ */
+bool tickDayNight();
+/** The night look is wanted and differs from the day map: the night bake when one is
+ *  on flash, else the day map dimmed in software. */
+bool nightShown();
+/** A night (Dark Matter) set for the current bake is on flash. */
+bool hasNightBake();
+#endif
+
 /** True when the decoded RGB565 cache is ready in PSRAM. */
 bool cacheReady();
 
@@ -89,6 +110,10 @@ bool uploadFinish(size_t total_bytes, Style style, uint8_t range_miles);
 /** Store the upload as the sharper copy for a smaller range under the current main
  *  bake (the settings page sends one per smaller preset right after the main one). */
 bool uploadFinishDetail(uint8_t range_miles);
+/** Store the upload as part of the night set for the current bake: the main night
+ *  image (range_miles = the bake's coverage) or, with detail, a smaller range's copy.
+ *  The page sends them after the day set when the day / night switch is on. */
+bool uploadFinishNight(uint8_t range_miles, bool detail);
 #endif
 void uploadAbort();
 

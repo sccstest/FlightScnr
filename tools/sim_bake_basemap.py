@@ -18,6 +18,8 @@ Usage (simulator closed — it rewrites nvs.txt while running):
   python tools/sim_bake_basemap.py --style vfr
   python tools/sim_bake_basemap.py --style dark --carto-key YOUR_KEY [--miles 10]
   python tools/sim_bake_basemap.py --off          # hide the map again
+  python tools/sim_bake_basemap.py --style voyager --carto-key KEY --night
+                                                # + Dark Matter night set (4C day / night map)
 
 Styles: dark / light / voyager (CARTO, free key from carto.com/basemaps/apikey)
         vfr (FAA VFR Sectional via ArcGIS, US only, no key).
@@ -231,6 +233,9 @@ def main() -> int:
     ap.add_argument("--off", action="store_true", help="turn the basemap off")
     ap.add_argument("--labels", action="store_true",
                     help="voyager only: keep town and road names on the map")
+    ap.add_argument("--night", action="store_true",
+                    help="also bake the Dark Matter night set for the day / night map "
+                         "(needs --carto-key)")
     args = ap.parse_args()
     global LABELS
     LABELS = args.labels
@@ -289,6 +294,33 @@ def main() -> int:
              wash).save(detail_path, "JPEG", quality=88, optimize=True)
         mask |= 1 << i
     nvs[("fs_basemap", "lvl")] = str(mask)
+
+    # Night set for the 4C's day / night map (Look switch "Day / night map"): the same
+    # bakes in Dark Matter, as /basemap_n.jpg and /basemap_n_<mi>.jpg. A new day bake
+    # drops the old night set, as on the device.
+    littlefs = args.data / "littlefs"
+    for old in littlefs.glob("basemap_n*.jpg"):
+        old.unlink()
+    nvs[("fs_basemap", "nok")] = "0"
+    nvs[("fs_basemap", "nlvl")] = "0"
+    if args.night and args.style != "dark":
+        if not args.carto_key:
+            print("  --night needs a CARTO key (Dark Matter): night set skipped.")
+        else:
+            night_contrast = int(nvs.get(("fs_basemap", "ctr_d"), "100") or 100)
+            bake("dark", lat, lon, miles, facing, args.carto_key, night_contrast,
+                 wash).save(littlefs / "basemap_n.jpg", "JPEG", quality=88, optimize=True)
+            night_mask = 0
+            for i, r in enumerate(RANGE_OPTIONS):
+                if r >= miles:
+                    continue
+                bake("dark", lat, lon, r, facing, args.carto_key, night_contrast,
+                     wash).save(littlefs / f"basemap_n_{r}.jpg", "JPEG", quality=88,
+                                optimize=True)
+                night_mask |= 1 << i
+            nvs[("fs_basemap", "nok")] = "1"
+            nvs[("fs_basemap", "nlvl")] = str(night_mask)
+            print("  night set (Dark Matter) written for the day / night map")
 
     nvs.update({
         ("fs_basemap", "en"): "1",

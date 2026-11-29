@@ -664,7 +664,7 @@ bool blendInto(uint16_t* pixels, int w, int h) {
   // a 1 px outline in a darker shade of its colour, like a weather-app radar. Dark
   // maps keep the softer tint, which already stands out.
   const bool light_map = services::basemap::enabled() &&
-                         services::basemap::storedStyle() != services::basemap::Style::Dark;
+                         services::basemap::displayedStyle() != services::basemap::Style::Dark;
   uint16_t rgb[kClassCount + 1][3] = {};
   uint16_t edge[kClassCount + 1][3] = {};
   uint16_t alpha[kClassCount + 1] = {};
