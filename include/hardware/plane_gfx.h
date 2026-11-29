@@ -83,6 +83,13 @@ class PlaneGfx {
    */
   bool averageLuma(int16_t x, int16_t y, int16_t w, int16_t h, uint8_t* out) const;
   void drawString(const char* text, int16_t x, int16_t y);
+  /**
+   * Coverage drawString() would paint for `text` at (x, y) with the current font and
+   * datum, max-combined into an 8-bit mask (mask_w x mask_h, x/y in mask pixels).
+   * For halos and shadows behind text. False without an anti-aliased font.
+   */
+  bool stringCoverage(const char* text, int16_t x, int16_t y, uint8_t* mask, int mask_w,
+                      int mask_h) const;
 
   void startWrite();
   void endWrite();

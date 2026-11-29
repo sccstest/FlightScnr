@@ -65,4 +65,9 @@ void fillConvex(const Target& t, const float* vx, const float* vy, int n, uint16
 void fillTriangle(const Target& t, float x0, float y0, float x1, float y1, float x2,
                   float y2, uint16_t color);
 
+/** Box blur of radius r along the rows (horizontal) or the columns of a w x h 8-bit
+ *  grid, src into dst (not in place). Outside the grid counts as 0. Two passes each
+ *  way come close to a Gaussian; used for soft shadows and text halos. */
+void boxBlur8(const uint8_t* src, uint8_t* dst, int w, int h, int r, bool horizontal);
+
 }  // namespace hardware::aa
