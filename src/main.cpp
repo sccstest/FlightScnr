@@ -2783,8 +2783,13 @@ static void tickOutageAircraft() {
                 static_cast<unsigned>(services::adsb::aircraftCount()));
   services::adsb::clearAircraft();
   if (g_screen == AppScreen::Radar && g_radar_visible && !g_radar_full_draw_pending) {
-    const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
-    ui::radarDisplayRefreshAircraft();
+    if (ui::look::enabled(ui::look::Feature::PlaneFades)) {
+      // Each plane fades out by itself (radar ghosts on the glide frames).
+      ui::radarDisplayRefreshAircraft();
+    } else {
+      const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
+      ui::radarDisplayRefreshAircraft();
+    }
   } else {
     ui::radarDisplayInvalidateAircraft();
   }
