@@ -112,7 +112,7 @@ void drawCenterLine(const char* text, int* y, UiTextStyle style, uint16_t fg,
 
 void drawTimeWithAmPm(int* y, const char* time_line, const char* ampm_line, uint16_t time_fg,
                       uint16_t ampm_fg, uint16_t bg) {
-  const UiTextStyle time_style = displayFontClockTime();
+  const UiTextStyle time_style = displayFontTabular(displayFontClockTime());
   const UiTextStyle ampm_style = displayFontClockAmPm();
   const int time_w = displayFontWidth(tft, time_style, time_line);
   const int time_h = displayFontHeight(tft, time_style);

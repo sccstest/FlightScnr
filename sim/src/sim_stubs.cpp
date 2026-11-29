@@ -8,12 +8,34 @@
 #include "services/ota_github.h"
 #include "services/settings_web.h"
 #include "services/wifi_setup.h"
+#include "ui/boot_screens.h"
+
+#include <cstdlib>
 
 bool wifiShowsSetupScreenOnBoot() { return false; }
 void wifiResetCredentialsAndReboot() {
   Serial.println("[sim] Wi-Fi reset requested (no-op in the simulator)");
 }
 bool wifiSetupConnect() {
+  // --setup-screens: walk through the Wi-Fi setup screens the simulator otherwise
+  // skips (portal QR, connecting sonar, failed, connected), 3 s each, for screenshots.
+  if (getenv("FLIGHTSCNR_SIM_SETUP_SCREENS") != nullptr) {
+    Serial.println("[sim] setup screen: portal");
+    bootScreenShowPortalHint();
+    delay(3000);
+    Serial.println("[sim] setup screen: connecting");
+    bootScreenConnectingStart("Office Guest 5G");
+    for (unsigned long t0 = millis(); millis() - t0 < 3000;) {
+      bootScreenConnectingPulse();
+      delay(50);
+    }
+    Serial.println("[sim] setup screen: failed");
+    bootScreenShowConnectFailed();
+    delay(3000);
+    Serial.println("[sim] setup screen: connected");
+    bootScreenShowConnected("Office Guest 5G", "192.168.1.42");
+    delay(3000);
+  }
   Serial.println("[sim] Wi-Fi: using the PC's network");
   return true;
 }

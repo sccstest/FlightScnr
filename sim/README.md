@@ -112,6 +112,13 @@ same tiles, zoom, projection, rotation and color adjustments. It writes
   `[sim] mouse down X,Y`.
 - `--data DIR` uses a different settings/cache folder.
 
+- `--setup-screens` shows the Wi-Fi setup screens the simulator otherwise skips, 3 s
+  each, right after boot: setup QR (portal), "Connecting to" sonar, "Could not
+  connect", "Connected". Screenshot them with `--shot 1.5 --shot 4.6 --shot 7.5 --shot 10.5`.
+- Tear-free double buffer (`config::kPanelDoubleBuffer`, off by default) can be tried
+  here too: `$env:PLATFORMIO_BUILD_FLAGS='-DFLIGHTSCNR_PANEL_DOUBLE_BUFFER=1'; pio run -e sim`
+  (clear the variable and build again to go back). The log then says "DSI: double buffer on".
+
 - `--offline` makes Wi-Fi report disconnected and every HTTP request fail, for the
   whole run (or set `FLIGHTSCNR_SIM_OFFLINE=1`).
 - `--wifi-down A[:B]` drops Wi-Fi from A to B seconds. Leave out B to keep it down.

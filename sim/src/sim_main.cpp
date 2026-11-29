@@ -325,6 +325,8 @@ int main(int argc, char** argv) {
   bool hidden = false;
   for (int i = 1; i < argc; ++i) {
     if (strcmp(argv[i], "--hidden") == 0) hidden = true;
+    // --setup-screens: show the Wi-Fi setup screens at boot (see sim_stubs.cpp).
+    if (strcmp(argv[i], "--setup-screens") == 0) _putenv("FLIGHTSCNR_SIM_SETUP_SCREENS=1");
   }
   std::vector<ScriptEvent> script = parseScript(argc, argv);
   const double exit_after = argDouble(argc, argv, "--exit-after", -1);

@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "config.h"
+
 // ---------------------------------------------------------------------------
 // P4FramebufferBus
 // ---------------------------------------------------------------------------
@@ -48,6 +50,10 @@ void P4FramebufferBus::markDirty(int16_t y0, int16_t y1) {
   if (y1 > touch_y1_) touch_y1_ = y1;
   if (win_x0_ < touch_x0_) touch_x0_ = win_x0_;
   if (win_x1_ > touch_x1_) touch_x1_ = win_x1_;
+  if (presenter_ != nullptr) {
+    if (y0 < present_y0_) present_y0_ = y0;
+    if (y1 > present_y1_) present_y1_ = y1;
+  }
 }
 
 void P4FramebufferBus::redirect(uint16_t* buf) {
@@ -71,6 +77,19 @@ bool P4FramebufferBus::takeTouched(int16_t* x0, int16_t* y0, int16_t* x1, int16_
   *y0 = ty0;
   *x1 = tx1;
   *y1 = ty1;
+  return true;
+}
+
+bool P4FramebufferBus::takePresentRows(int16_t* y0, int16_t* y1) {
+  const int16_t a = std::max<int16_t>(0, present_y0_);
+  const int16_t b = std::min<int16_t>(static_cast<int16_t>(fb_h_ - 1), present_y1_);
+  present_y0_ = INT16_MAX;
+  present_y1_ = -1;
+  if (fb_ == nullptr || b < a) {
+    return false;
+  }
+  *y0 = a;
+  *y1 = b;
   return true;
 }
 
@@ -118,6 +137,9 @@ void P4FramebufferBus::endWrite() {
   }
   if (write_depth_ == 0) {
     flushDirty();
+    if (presenter_ != nullptr) {
+      presenter_->onWriteSessionEnd();
+    }
   }
 }
 
@@ -220,6 +242,9 @@ void P4FramebufferBus::writePixels(uint16_t* data, uint32_t len) {
   markDirty(y_start, static_cast<int16_t>(cur_y_));
   if (write_depth_ == 0) {
     flushDirty();
+    if (presenter_ != nullptr) {
+      presenter_->onWriteSessionEnd();
+    }
   }
 }
 
@@ -241,6 +266,18 @@ IRAM_ATTR bool onDpiVsync(esp_lcd_panel_handle_t, esp_lcd_dpi_panel_event_data_t
   return woken == pdTRUE;
 }
 #endif
+
+/** DPI frame finished (ISR): a buffer switch requested before it has taken effect. */
+bool IRAM_ATTR onDpiFrameDone(esp_lcd_panel_handle_t, esp_lcd_dpi_panel_event_data_t*,
+                              void* user_ctx) {
+  BaseType_t woken = pdFALSE;
+  xSemaphoreGiveFromISR(static_cast<SemaphoreHandle_t>(user_ctx), &woken);
+  return woken == pdTRUE;
+}
+
+/** Longest a frame may run without showing anything (blocking loops inside loop()). */
+constexpr unsigned long kMaxUnpresentedMs = 50;
+
 }  // namespace
 
 bool Arduino_P4Dsi::waitVsync(uint32_t timeout_ms) {
@@ -255,6 +292,66 @@ Arduino_P4Dsi::Arduino_P4Dsi(P4FramebufferBus* bus, int8_t rst, const P4DsiConfi
     : Arduino_TFT(bus, rst, 0, true, cfg.width, cfg.height, 0, 0, 0, 0),
       fb_bus_(bus),
       cfg_(cfg) {}
+
+void Arduino_P4Dsi::present() {
+  if (!doubleBuffered() || presenting_ || dpi_panel_ == nullptr) {
+    return;
+  }
+  int16_t y0 = 0;
+  int16_t y1 = 0;
+  if (!fb_bus_->takePresentRows(&y0, &y1)) {
+    return;
+  }
+  presenting_ = true;
+  fb_bus_->flushDirty();
+  const size_t w = cfg_.width;
+  const uint8_t hidden = static_cast<uint8_t>(shown_ ^ 1);
+  uint16_t* drawn = fbs_[hidden];
+  auto* sem = static_cast<SemaphoreHandle_t>(vsync_sem_);
+  xSemaphoreTake(sem, 0);  // drop a stale frame event
+  // A pointer inside one of the panel's own buffers: the driver only writes back the
+  // given rows from cache and scans out that buffer from the next frame on.
+  esp_lcd_panel_draw_bitmap(static_cast<esp_lcd_panel_handle_t>(dpi_panel_), 0, y0,
+                            static_cast<int>(w), y1 + 1, drawn + static_cast<size_t>(y0) * w);
+  // The frame in flight still reads the old buffer; once it is done the old buffer is
+  // free. A missed event (timeout) only risks a brief tear, never a hang.
+  xSemaphoreTake(sem, pdMS_TO_TICKS(40));
+  shown_ = hidden;
+  // Bring the other buffer up to date with the rows just shown, then draw into it.
+  uint16_t* next = fbs_[shown_ ^ 1];
+  const size_t offset = static_cast<size_t>(y0) * w;
+  const size_t bytes = static_cast<size_t>(y1 - y0 + 1) * w * sizeof(uint16_t);
+  memcpy(next + offset, drawn + offset, bytes);
+  esp_cache_msync(next + offset, bytes,
+                  ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+  fb_bus_->switchDrawBuffer(next);
+  frame_mark_ms_ = millis();
+  presenting_ = false;
+}
+
+void Arduino_P4Dsi::beginFrame() {
+  if (frame_depth_++ == 0) {
+    frame_mark_ms_ = millis();
+  }
+}
+
+void Arduino_P4Dsi::endFrame() {
+  if (frame_depth_ > 0) {
+    --frame_depth_;
+  }
+  if (frame_depth_ == 0) {
+    present();
+  }
+}
+
+void Arduino_P4Dsi::onWriteSessionEnd() {
+  if (!doubleBuffered()) {
+    return;
+  }
+  if (frame_depth_ == 0 || millis() - frame_mark_ms_ >= kMaxUnpresentedMs) {
+    present();
+  }
+}
 
 void Arduino_P4Dsi::sendDcs(uint8_t cmd, const uint8_t* data, size_t len) {
   if (dbi_io_ == nullptr) {
@@ -311,7 +408,8 @@ void Arduino_P4Dsi::tftInit() {
   dpi_cfg.dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT;
   dpi_cfg.dpi_clock_freq_mhz = cfg_.dpi_clock_mhz;
   dpi_cfg.pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565;
-  dpi_cfg.num_fbs = 1;
+  // Second buffer only for the tear-free option (one more ~1 MB of PSRAM).
+  dpi_cfg.num_fbs = config::kPanelDoubleBuffer ? 2 : 1;
   dpi_cfg.video_timing.h_size = cfg_.width;
   dpi_cfg.video_timing.v_size = cfg_.height;
   dpi_cfg.video_timing.hsync_pulse_width = cfg_.hsync_pulse;
@@ -414,13 +512,52 @@ void Arduino_P4Dsi::tftInit() {
 #endif
 
   void* fb = nullptr;
-  err = esp_lcd_dpi_panel_get_frame_buffer(panel, 1, &fb);
+  void* fb_second = nullptr;
+  if (config::kPanelDoubleBuffer) {
+    err = esp_lcd_dpi_panel_get_frame_buffer(panel, 2, &fb, &fb_second);
+  } else {
+    err = esp_lcd_dpi_panel_get_frame_buffer(panel, 1, &fb);
+  }
   if (err != ESP_OK || fb == nullptr) {
     Serial.printf("DSI: no framebuffer: %s\n", esp_err_to_name(err));
     return;
   }
   fb_ = static_cast<uint16_t*>(fb);
-  fb_bus_->attachFramebuffer(fb_, cfg_.width, cfg_.height);
+  if (config::kPanelDoubleBuffer && fb_second != nullptr) {
+    // Buffer 0 is on screen after init; drawing starts in buffer 1. Both start black
+    // so the first present only has to carry the rows that were drawn.
+    const size_t bytes = static_cast<size_t>(cfg_.width) * cfg_.height * sizeof(uint16_t);
+    fbs_[0] = fb_;
+    fbs_[1] = static_cast<uint16_t*>(fb_second);
+    for (uint16_t* b : fbs_) {
+      memset(b, 0, bytes);
+      esp_cache_msync(b, bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    }
+    shown_ = 0;
+    SemaphoreHandle_t sem = xSemaphoreCreateBinary();
+    esp_lcd_dpi_panel_event_callbacks_t cbs = {};
+    cbs.on_frame_buf_complete = onDpiFrameDone;
+#if !defined(FLIGHTSCNR_SIM)
+    // Registering replaces the earlier callback set: keep the VSYNC event too.
+    if (s_vsync_sem != nullptr) {
+      cbs.on_vsync = onDpiVsync;
+    }
+#endif
+    if (sem != nullptr &&
+        esp_lcd_dpi_panel_register_event_callbacks(panel, &cbs, sem) == ESP_OK) {
+      vsync_sem_ = sem;
+      fb_bus_->attachFramebuffer(fbs_[1], cfg_.width, cfg_.height);
+      fb_bus_->setPresenter(this);
+      Serial.println("DSI: double buffer on (tear-free present)");
+    } else {
+      // No vsync event: stay single-buffered on buffer 0 (the one on screen).
+      Serial.println("DSI: double buffer callback failed, using one buffer");
+      fbs_[0] = fbs_[1] = nullptr;
+      fb_bus_->attachFramebuffer(fb_, cfg_.width, cfg_.height);
+    }
+  } else {
+    fb_bus_->attachFramebuffer(fb_, cfg_.width, cfg_.height);
+  }
 #if defined(FLIGHTSCNR_DSI_PROBE)
   // Diagnostic build only (-DFLIGHTSCNR_DSI_PROBE=1): loop a visible test forever.
   // Phase 1 is the DSI host's own colour-bar generator (no framebuffer involved);

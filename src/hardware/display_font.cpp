@@ -121,6 +121,7 @@ void displayFontApply(PlaneGfx& gfx, UiTextStyle style) {
   gfx.setTextWrap(false);
   gfx.setTextSize(1);
   gfx.setFont(style.font);
+  gfx.setTabularDigits(style.tabular);
 }
 
 int displayFontHeight(PlaneGfx& gfx, UiTextStyle style) {

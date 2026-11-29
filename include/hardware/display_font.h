@@ -6,7 +6,17 @@
 /** Montserrat Bold 4-bit antialiased font preset for UI text. */
 struct UiTextStyle {
   const AaFont* font;
+  /** Tabular digits (fixed-width 0-9) for numbers that change in place; see
+   *  PlaneGfx::setTabularDigits(). Brace-initialized styles leave it off. */
+  bool tabular;
 };
+
+/** The same style with tabular digits: for live numbers (altitude, speed, distance,
+ *  clock, countdowns) so they keep their width as the digits change. */
+inline UiTextStyle displayFontTabular(UiTextStyle style) {
+  style.tabular = true;
+  return style;
+}
 
 UiTextStyle displayFontTitle();
 UiTextStyle displayFontBody();

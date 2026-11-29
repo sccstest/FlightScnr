@@ -2867,7 +2867,11 @@ void loop() {
     delay(simLoopStallMs());
   }
 #endif
-  loopBody();
+  {
+    // Tear-free option (config::kPanelDoubleBuffer): one present per pass. No-op off.
+    PanelFrame frame(tft);
+    loopBody();
+  }
   // Screen effects render their next frame after everything this pass drew; the
   // backlight finishes a deferred sleep. Both return at once when nothing is moving.
   ui::fx::tick();

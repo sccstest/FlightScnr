@@ -116,7 +116,7 @@ void drawCountdown(int countdown_sec, uint16_t fg, uint16_t bg) {
                kCountdownRegionH, bg);
   char countdown[28];
   snprintf(countdown, sizeof(countdown), "Continuing in %d...", countdown_sec);
-  displayFontApply(tft, displayFontDetail());
+  displayFontApply(tft, displayFontTabular(displayFontDetail()));  // ticks in place
   tft.setTextDatum(TextDatum::TopCenter);
   tft.setTextColor(fg, bg);
   tft.drawString(countdown, kCenterX, kCountdownY);

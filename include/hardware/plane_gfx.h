@@ -74,6 +74,16 @@ class PlaneGfx {
   void setFont(const AaFont* font);
   void setTextDatum(TextDatum datum);
   void setTextWrap(bool wrap);
+  /**
+   * Tabular figures for anti-aliased fonts: digits 0-9 step by one fixed advance (the
+   * widest digit's), each glyph centered in its cell, so a number that changes in
+   * place (altitude, clock, countdown) keeps its width and does not jiggle. Digits
+   * then count as their whole cell in textWidth() and the datum, so measuring and
+   * drawing agree. Off by default; setFont() turns it off (displayFontApply() sets it
+   * from the style, see displayFontTabular()).
+   */
+  void setTabularDigits(bool on) { tabular_digits_ = on; }
+  bool tabularDigits() const { return tabular_digits_; }
 
   int textWidth(const char* text) const;
   int fontHeight() const;
@@ -94,11 +104,23 @@ class PlaneGfx {
   void startWrite();
   void endWrite();
 
+  /**
+   * Frames for the tear-free panel option (config::kPanelDoubleBuffer, P4): drawing
+   * between beginFrame() and endFrame() is shown at once, at the next vsync, when the
+   * outermost endFrame() runs. Without the option, or on other boards, these do
+   * nothing. Use PanelFrame below.
+   */
+  void beginFrame();
+  void endFrame();
+
   /** Redirect all drawing into a full-screen RAM canvas, then blit it to the
    *  panel in one aligned pass on endOffscreen(). Lets 1-bit glyphs render at
    *  full resolution on panels that quantize direct pixel writes to a 2x2 grid
-   *  (CO5300 / pixelAlign2). No-op returning false when pixelAlign2 is off, a
-   *  panel write session is open, or the canvas allocation fails. */
+   *  (CO5300 / pixelAlign2). On the P4 framebuffer panel it is how full-screen
+   *  pages get anti-aliased shapes (the canvas is a RAM target) and land in one
+   *  piece instead of drawing step by step. No-op returning false on the other
+   *  panels, when a panel write session is open, or when the canvas allocation
+   *  fails. */
   bool beginOffscreen();
   void endOffscreen();
   /**
@@ -131,6 +153,10 @@ class PlaneGfx {
   int16_t fb_w_ = 0;
   int16_t fb_h_ = 0;
   bool smooth_ = true;
+  bool tabular_digits_ = false;
+  // Tabular digit advance of the current AA font (computed on first use).
+  mutable const AaFont* tab_font_ = nullptr;
+  mutable int16_t tab_advance_ = 0;
 
   // Offscreen compose state (see beginOffscreen): a cached full-screen canvas
   // that temporarily replaces gfx_ so draws bypass the panel's 2x2 alignment.
@@ -141,6 +167,10 @@ class PlaneGfx {
   bool offscreen_active_ = false;
 
   bool targetUsesPixelAlign2() const;
+  /** Whether beginOffscreen() composes in RAM for this panel (see there). */
+  bool offscreenWorthwhile() const;
+  /** Fixed digit advance when tabular digits are on, else 0. */
+  int16_t tabularAdvance() const;
   /** The RAM buffer for anti-aliased shapes, or false (hard-edged Arduino_GFX). */
   bool smoothTarget(hardware::aa::Target* out) const;
   void drawLinePixelAlign2(int16_t x0, int16_t y0, int16_t x1, int16_t y1,
@@ -172,6 +202,19 @@ class PanelSession {
 
   PanelSession(const PanelSession&) = delete;
   PanelSession& operator=(const PanelSession&) = delete;
+
+ private:
+  PlaneGfx* gfx_;
+};
+
+/** RAII frame for PlaneGfx::beginFrame() / endFrame() (tear-free panel option). */
+class PanelFrame {
+ public:
+  explicit PanelFrame(PlaneGfx& gfx) : gfx_(&gfx) { gfx_->beginFrame(); }
+  ~PanelFrame() { gfx_->endFrame(); }
+
+  PanelFrame(const PanelFrame&) = delete;
+  PanelFrame& operator=(const PanelFrame&) = delete;
 
  private:
   PlaneGfx* gfx_;

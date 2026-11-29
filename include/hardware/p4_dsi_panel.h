@@ -46,6 +46,8 @@ struct P4DsiConfig {
   size_t init_cmds_len;
 };
 
+class Arduino_P4Dsi;
+
 class P4FramebufferBus : public Arduino_DataBus {
  public:
   P4FramebufferBus() = default;
@@ -61,10 +63,21 @@ class P4FramebufferBus : public Arduino_DataBus {
    * effect owns the visible framebuffer.
    */
   void redirect(uint16_t* buf);
-  /** The framebuffer the DSI scans out (never the redirect target). */
-  uint16_t* panelBuffer() const { return panel_fb_; }
+  /** The framebuffer the DSI scans out (never the redirect target). Null with the
+   *  double buffer (config::kPanelDoubleBuffer): the scanned-out buffer alternates, so
+   *  screen effects (ui/screen_fx) turn themselves off and screens switch instantly. */
+  uint16_t* panelBuffer() const { return presenter_ != nullptr ? nullptr : panel_fb_; }
   /** Bounding box of every pixel window written since the last call; false if none. */
   bool takeTouched(int16_t* x0, int16_t* y0, int16_t* x1, int16_t* y1);
+
+  /** The buffer draws land in (the hidden one with a double buffer). */
+  uint16_t* drawBuffer() const { return fb_; }
+  /** Double buffer: the panel to ask for a present when a write session ends. */
+  void setPresenter(Arduino_P4Dsi* panel) { presenter_ = panel; }
+  /** Rows written since the last present; false when none. Clears the range. */
+  bool takePresentRows(int16_t* y0, int16_t* y1);
+  /** Double buffer: draw into `fb` from now on (after a swap). */
+  void switchDrawBuffer(uint16_t* fb) { fb_ = fb; }
 
   bool begin(int32_t speed = GFX_NOT_DEFINED, int8_t dataMode = GFX_NOT_DEFINED) override;
   void beginWrite() override;
@@ -106,7 +119,11 @@ class P4FramebufferBus : public Arduino_DataBus {
   int16_t touch_x1_ = -1;
   int16_t touch_y0_ = INT16_MAX;
   int16_t touch_y1_ = -1;
+  // Rows changed since the last present (double buffer only).
+  int16_t present_y0_ = INT16_MAX;
+  int16_t present_y1_ = -1;
   uint8_t write_depth_ = 0;
+  Arduino_P4Dsi* presenter_ = nullptr;
 
   bool have_msb_ = false;
   uint8_t msb_ = 0;
@@ -124,7 +141,27 @@ class Arduino_P4Dsi : public Arduino_TFT {
   /** Brightness is the LCD_BL PWM (display_brightness.cpp), not a DCS command. */
   void Display_Brightness(uint8_t brightness) override;
 
-  uint16_t* framebuffer() const { return fb_; }
+  /** The framebuffer draws go to (PSRAM). Reading it is fine; writes go through the
+   *  bus so the dirty rows are written back from cache. With the double buffer this
+   *  is the hidden buffer, which always holds the latest drawing. */
+  uint16_t* framebuffer() const { return fb_bus_->drawBuffer(); }
+
+  /**
+   * Double buffer (config::kPanelDoubleBuffer): show what was drawn since the last
+   * present. Waits for the vsync that switches buffers, then copies the changed
+   * rows into the other buffer, which becomes the new draw buffer. No-op with one
+   * buffer or when nothing changed.
+   */
+  void present();
+  /** Frames: between beginFrame() and endFrame() writes are not presented on their
+   *  own (endFrame() presents once). Outside a frame each finished write session is
+   *  presented, so blocking screens (setup, portal) still update. Nestable. */
+  void beginFrame();
+  void endFrame();
+  /** Called by the bus when its outermost write session ends. */
+  void onWriteSessionEnd();
+  bool doubleBuffered() const { return fbs_[1] != nullptr; }
+
   /**
    * Wait (up to timeout_ms) for the next VSYNC from the DPI controller, so a
    * full-screen write that starts now stays ahead of the scan-out (no tear line).
@@ -143,6 +180,14 @@ class Arduino_P4Dsi : public Arduino_TFT {
   uint16_t* fb_ = nullptr;
   void* dbi_io_ = nullptr;     // esp_lcd_panel_io_handle_t
   void* dpi_panel_ = nullptr;  // esp_lcd_panel_handle_t
+  // Double buffer state: both buffers, the one on screen, the vsync semaphore.
+  uint16_t* fbs_[2] = {nullptr, nullptr};
+  uint8_t shown_ = 0;
+  void* vsync_sem_ = nullptr;  // SemaphoreHandle_t
+  uint8_t frame_depth_ = 0;
+  bool presenting_ = false;
+  /** Start of the open frame, or the last present inside it. */
+  unsigned long frame_mark_ms_ = 0;
 };
 
 #endif  // FLIGHTSCNR_BOARD_WAVESHARE_P4_4C

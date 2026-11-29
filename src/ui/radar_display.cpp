@@ -1171,91 +1171,214 @@ size_t visibleAircraftCount() {
   return visible;
 }
 
-// --- Link badge ("No Wi-Fi" / "Flight data offline") -----------------------
-// A pill in the lower part of the scope, drawn over the aircraft layer so it is
-// part of every composed frame. Solid warning colors read on both the dark
-// radar and the light map styles; only the outline and text ink change.
+// --- Status pill ("No Wi-Fi", "Flight data offline", waiting, empty sky) ----------
+// One small rounded pill low in the scope: an icon and one short line on the deep
+// slate of the flight detail page, drawn over the aircraft layer so it is part of
+// every composed frame. The connection problems keep their old wording and timing
+// (see main.cpp tickLinkStatus); they get an amber icon and white text, the calm
+// notes ("Looking for aircraft" before the first data, "No aircraft in range" when
+// the scope is empty) a muted icon and soft text. Lightness, not hue, tells them apart.
 
 RadarLinkStatus s_link_status = RadarLinkStatus::Ok;
 
-/** Vertical center of the badge: well inside the outer ring, above the "S". */
-int linkBadgeCenterY() { return radar::kCenterY + (radar::kGridOuterRadius * 58) / 100; }
+enum class StatusPill : uint8_t { None, Waiting, Empty, NoWifi, FeedDown };
+/** The pill the aircraft layer draws and lays tags around (see syncStatusPill). */
+StatusPill s_pill = StatusPill::None;
 
-const char* linkBadgeText(RadarLinkStatus status) {
-  switch (status) {
+StatusPill wantedStatusPill() {
+  switch (s_link_status) {
     case RadarLinkStatus::NoWifi:
-      return "No Wi-Fi";
+      return StatusPill::NoWifi;
     case RadarLinkStatus::FeedDown:
+      return StatusPill::FeedDown;
+    default:
+      break;
+  }
+  if (services::adsb::lastFetchOkAgeMs() == UINT32_MAX) {
+    return StatusPill::Waiting;
+  }
+  return visibleAircraftCount() == 0 ? StatusPill::Empty : StatusPill::None;
+}
+
+/** Whether the overhead sign's band is up (the pill then sits just above it). */
+bool pillSignShown() {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  int sx = 0, sy = 0, sw = 0, sh = 0;
+  return overheadSignBounds(&sx, &sy, &sw, &sh);
+#else
+  return false;
+#endif
+}
+bool s_pill_sign = false;  // pillSignShown() when the pill was last placed
+
+/** Vertical center of a pill `h` tall: well inside the outer ring, above the "S",
+ *  and clear of the overhead sign's band when that is up. */
+int linkBadgeCenterY(int h) {
+  int cy = radar::kCenterY + (radar::kGridOuterRadius * 58) / 100;
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  int sx = 0, sy = 0, sw = 0, sh = 0;
+  if (overheadSignBounds(&sx, &sy, &sw, &sh)) {
+    cy = std::min(cy, sy - h / 2 - ui::sc(6));
+  }
+#endif
+  (void)h;
+  return cy;
+}
+
+const char* statusPillText(StatusPill pill) {
+  switch (pill) {
+    case StatusPill::Waiting:
+      return "Looking for aircraft";
+    case StatusPill::Empty:
+      return "No aircraft in range";
+    case StatusPill::NoWifi:
+      return "No Wi-Fi";
+    case StatusPill::FeedDown:
       return "Flight data offline";
     default:
       return nullptr;
   }
 }
 
-/** The pill including its outline, while a badge is shown. */
+struct PillMetrics {
+  int text_w;
+  int text_h;
+  int h;
+  int icon;  ///< icon box (square), left of the text
+  int gap;
+  int w;
+};
+
+PillMetrics statusPillMetrics(PlaneGfx& g, const char* text) {
+  const UiTextStyle style = displayFontDetail();
+  PillMetrics m;
+  m.text_h = displayFontHeight(g, style);
+  m.text_w = g.textWidth(text);  // displayFontHeight applied the style
+  m.h = m.text_h + ui::sc(12);
+  m.icon = m.text_h + ui::sc(5);
+  m.gap = ui::sc(7);
+  // Round caps hold the padding: half the height on each side, a bit less on the
+  // icon side so the icon sits close to the cap like a chip.
+  m.w = m.h / 2 + m.icon + m.gap + m.text_w + m.h / 2;
+  return m;
+}
+
+/** The pill including its outline, while one is shown. */
 bool linkBadgeBox(IntRect* out) {
-  const char* text = linkBadgeText(s_link_status);
+  const char* text = statusPillText(s_pill);
   if (text == nullptr) {
     return false;
   }
-  const UiTextStyle style = displayFontDetail();
-  displayFontApply(tft, style);
-  const int h = displayFontHeight(tft, style) + ui::sc(8);
-  const int w = tft.textWidth(text) + 2 * ui::sc(4) + ui::sc(7) + h;
-  const int o = ui::sc(2) + 1;
-  *out = IntRect{radar::kCenterX - w / 2 - o, linkBadgeCenterY() - h / 2 - o, w + 2 * o,
-                 h + 2 * o};
+  const PillMetrics m = statusPillMetrics(tft, text);
+  const int o = ui::sc(1) + 1;
+  *out = IntRect{radar::kCenterX - m.w / 2 - o, linkBadgeCenterY(m.h) - m.h / 2 - o, m.w + 2 * o,
+                 m.h + 2 * o};
   return true;
 }
 
+/** The pill's glyph in a size x size box centered at (cx, cy). */
+void drawStatusPillIcon(StatusPill pill, int cx, int cy, int size, uint16_t ink,
+                        uint16_t fill) {
+  const int r = size / 2;
+  const int t = std::max(3, ui::sc(2));  // stroke
+  switch (pill) {
+    case StatusPill::Waiting: {
+      // A dot sending two arcs out to the right: listening.
+      const int x0 = cx - r / 2;
+      s_draw->fillCircle(x0, cy, t, ink);
+      for (int i = 1; i <= 2; ++i) {
+        const int ro = t + i * (r * 11 / 20) + t / 2;
+        s_draw->fillArc(x0, cy, ro, ro - t, 305.0f, 55.0f, ink);
+      }
+      break;
+    }
+    case StatusPill::Empty:
+      // A small scope: ring and center dot.
+      s_draw->fillArc(cx, cy, r - 1, r - 1 - t, 0.0f, 360.0f, ink);
+      s_draw->fillCircle(cx, cy, t, ink);
+      break;
+    case StatusPill::NoWifi: {
+      // Wi-Fi fan (dot and two arcs opening up) with a slash through it.
+      const int base = cy + r * 2 / 3;
+      s_draw->fillCircle(cx, base - 1, t, ink);
+      for (int i = 1; i <= 2; ++i) {
+        const int ro = t + i * (r * 11 / 20) + t / 2;
+        s_draw->fillArc(cx, base, ro, ro - t, 225.0f, 315.0f, ink);
+      }
+      // The slash: a fill-coloured cut, then the ink line, so it reads over the arcs.
+      const float hw = static_cast<float>(t) * 0.55f;
+      s_draw->drawWideLine(cx - r + 1, cy - r + 2, cx + r - 1, cy + r - 2, hw + 1.5f, fill);
+      s_draw->drawWideLine(cx - r + 1, cy - r + 2, cx + r - 1, cy + r - 2, hw, ink);
+      break;
+    }
+    case StatusPill::FeedDown: {
+      // Exclamation mark in a ring.
+      s_draw->fillArc(cx, cy, r - 1, r - 1 - t, 0.0f, 360.0f, ink);
+      const int bar_w = t;
+      const int bar_h = r * 9 / 10;
+      s_draw->fillRect(cx - bar_w / 2, cy - bar_h * 6 / 10, bar_w, bar_h * 7 / 10, ink);
+      s_draw->fillRect(cx - bar_w / 2, cy + bar_h * 3 / 10, bar_w, bar_w, ink);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
 void drawLinkBadge() {
-  const char* text = linkBadgeText(s_link_status);
+  const StatusPill pill = s_pill;
+  const char* text = statusPillText(pill);
   if (text == nullptr) {
     return;
   }
-  const UiTextStyle style = displayFontDetail();
-  displayFontApply(*s_draw, style);
-  const int text_h = displayFontHeight(*s_draw, style);
-  const int text_w = s_draw->textWidth(text);
-  const int h = text_h + ui::sc(8);
-  const int r = h / 2;
-  const int dot_r = ui::sc(4);
-  const int dot_gap = ui::sc(7);
-  const int w = text_w + 2 * dot_r + dot_gap + 2 * r;
-  const int x = radar::kCenterX - w / 2;
-  const int y = linkBadgeCenterY() - h / 2;
+  displayFontApply(*s_draw, displayFontDetail());
+  const PillMetrics m = statusPillMetrics(*s_draw, text);
+  const int x = radar::kCenterX - m.w / 2;
+  const int y = linkBadgeCenterY(m.h) - m.h / 2;
+  const int r = m.h / 2;
 
   label_layout::Box box;
   box.x = static_cast<int16_t>(x);
   box.y = static_cast<int16_t>(y);
-  box.w = static_cast<int16_t>(w);
-  box.h = static_cast<int16_t>(h);
+  box.w = static_cast<int16_t>(m.w);
+  box.h = static_cast<int16_t>(m.h);
   const bool light = tagSitsOnLightBackground(box);
-  const bool no_wifi = s_link_status == RadarLinkStatus::NoWifi;
-  // Red for no Wi-Fi, amber for a feed outage; slightly deeper on light maps.
-  const uint16_t fill = no_wifi ? (light ? s_draw->color565(190, 30, 30)
-                                         : s_draw->color565(215, 45, 40))
-                                : (light ? s_draw->color565(225, 140, 0)
-                                         : s_draw->color565(255, 170, 20));
-  const uint16_t ink = no_wifi ? s_draw->color565(255, 255, 255) : s_draw->color565(20, 20, 20);
-  const uint16_t outline = light ? s_draw->color565(40, 40, 40) : s_draw->color565(0, 0, 0);
+  const bool alert = pill == StatusPill::NoWifi || pill == StatusPill::FeedDown;
+  // Same slate as the flight detail page. A hairline rim: lighter on the dark
+  // radar, darker on the light map styles.
+  const uint16_t fill = s_draw->color565(16, 44, 52);
+  const uint16_t rim = light ? s_draw->color565(8, 24, 28) : s_draw->color565(70, 112, 122);
+  const uint16_t ink = alert ? s_draw->color565(255, 255, 255) : s_draw->color565(206, 224, 228);
+  const uint16_t icon_ink =
+      alert ? s_draw->color565(255, 204, 64) : s_draw->color565(138, 176, 184);
 
-  // Outline, then the pill (rect + round caps).
-  const int o = ui::sc(2);
-  s_draw->fillCircle(x + r, y + r, r + o, outline);
-  s_draw->fillCircle(x + w - r - 1, y + r, r + o, outline);
-  s_draw->fillRect(x + r, y - o, w - 2 * r, h + 2 * o, outline);
+  const int o = ui::sc(1);
+  s_draw->fillCircle(x + r, y + r, r + o, rim);
+  s_draw->fillCircle(x + m.w - r - 1, y + r, r + o, rim);
+  s_draw->fillRect(x + r, y - o, m.w - 2 * r, m.h + 2 * o, rim);
   s_draw->fillCircle(x + r, y + r, r, fill);
-  s_draw->fillCircle(x + w - r - 1, y + r, r, fill);
-  s_draw->fillRect(x + r, y, w - 2 * r, h, fill);
+  s_draw->fillCircle(x + m.w - r - 1, y + r, r, fill);
+  s_draw->fillRect(x + r, y, m.w - 2 * r, m.h, fill);
 
-  // Status dot (hollow ring = "not connected"), then the text.
-  const int dot_cx = x + r + dot_r;
-  s_draw->fillCircle(dot_cx, y + r, dot_r, ink);
-  s_draw->fillCircle(dot_cx, y + r, dot_r - ui::sc(2) > 0 ? dot_r - ui::sc(2) : 1, fill);
+  const int icon_cx = x + r + m.icon / 2 - ui::sc(3);
+  drawStatusPillIcon(pill, icon_cx, y + r, m.icon, icon_ink, fill);
+  displayFontApply(*s_draw, displayFontDetail());
   s_draw->setTextColor(ink);
   s_draw->setTextDatum(TextDatum::MiddleLeft);
-  s_draw->drawString(text, dot_cx + dot_r + dot_gap, y + r);
+  s_draw->drawString(text, icon_cx + m.icon / 2 + m.gap, y + r);
+}
+
+/** Pick the pill for the current state; a change re-lays the tags around it. */
+void syncStatusPill() {
+  const StatusPill want = wantedStatusPill();
+  const bool sign = pillSignShown();
+  // The pill moves up when the overhead sign comes, so that also repaints.
+  if (want == s_pill && (want == StatusPill::None || sign == s_pill_sign)) {
+    return;
+  }
+  s_pill = want;
+  s_pill_sign = sign;
+  radarDisplayInvalidateAircraft();
 }
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
@@ -3427,6 +3550,16 @@ void radarDisplayRefreshSweep() {
   radar::scaleTick();
   perfTick();
   initPalette();
+  {
+    // The pill also follows the clock (first data arriving, planes leaving range);
+    // a few checks a second is plenty.
+    static unsigned long s_last_pill_check_ms = 0;
+    const unsigned long now_ms = millis();
+    if (now_ms - s_last_pill_check_ms >= 250UL) {
+      s_last_pill_check_ms = now_ms;
+      syncStatusPill();
+    }
+  }
 
   if (s_basemap_bg_stale) {
     const bool can_try =
@@ -3552,6 +3685,7 @@ void radarDisplayRefreshSweep() {
 void radarDisplayDraw() {
   initPalette();
   initLabelMetrics();
+  syncStatusPill();
   s_dirty.clear();
   s_content_base_valid = false;
   s_prev_spoke_count = 0;
@@ -3576,6 +3710,8 @@ void radarDisplayDraw() {
 
 void radarDisplayRefreshAircraft() {
   initPalette();
+  // First data / empty scope / planes back: the status pill may come or go.
+  syncStatusPill();
   // One pass per poll: the sign first (whether it shows decides where tags may go),
   // then positions, highlights, tag text and the new tag layout. The dirty rects must
   // cover where the labels are about to land, not where they were. The rebuild below
@@ -3647,6 +3783,7 @@ void radarDisplaySetLinkStatus(RadarLinkStatus status) {
   s_link_status = status;
   // The badge blocks tags, so re-place them around it: repaint the whole layer.
   radarDisplayInvalidateAircraft();
+  syncStatusPill();
 }
 
 RadarLinkStatus radarDisplayLinkStatus() { return s_link_status; }

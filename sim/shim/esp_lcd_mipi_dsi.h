@@ -38,9 +38,25 @@ typedef struct {
   } flags;
 } esp_lcd_dpi_panel_config_t;
 
+typedef struct {
+} esp_lcd_dpi_panel_event_data_t;
+
+typedef bool (*esp_lcd_dpi_panel_general_cb_t)(esp_lcd_panel_handle_t panel,
+                                               esp_lcd_dpi_panel_event_data_t* edata,
+                                               void* user_ctx);
+
+typedef struct {
+  esp_lcd_dpi_panel_general_cb_t on_color_trans_done;
+  esp_lcd_dpi_panel_general_cb_t on_frame_buf_complete;
+  esp_lcd_dpi_panel_general_cb_t on_vsync;
+} esp_lcd_dpi_panel_event_callbacks_t;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+esp_err_t esp_lcd_dpi_panel_register_event_callbacks(esp_lcd_panel_handle_t panel,
+                                                     const esp_lcd_dpi_panel_event_callbacks_t* cbs,
+                                                     void* user_ctx);
 esp_err_t esp_lcd_new_dsi_bus(const esp_lcd_dsi_bus_config_t* cfg, esp_lcd_dsi_bus_handle_t* out);
 esp_err_t esp_lcd_new_panel_io_dbi(esp_lcd_dsi_bus_handle_t bus, const esp_lcd_dbi_io_config_t* cfg,
                                    esp_lcd_panel_io_handle_t* out);

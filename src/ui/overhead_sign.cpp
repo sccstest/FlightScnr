@@ -546,7 +546,7 @@ bool buildLine1(PlaneGfx& gfx, int max_w, int first, int last, Line* out) {
 
 /** Line 2: route · altitude · distance, dropping the least useful part to fit. */
 void buildLine2(PlaneGfx& gfx, int max_w, Line* out) {
-  displayFontApply(gfx, displayFontScale());
+  displayFontApply(gfx, displayFontTabular(displayFontScale()));  // live altitude / distance
   const bool has_route = s_state.origin[0] != '\0' && s_state.dest[0] != '\0';
   // Variants in preference order: bit0 route, bit1 altitude, bit2 distance.
   const uint8_t variants[] = {0x7, 0x3, 0x5, 0x6, 0x1, 0x2, 0x4};
@@ -684,7 +684,7 @@ void overheadSignDraw(PlaneGfx& gfx, uint16_t* fb, int fb_w, int fb_h) {
 
   Line l2;
   buildLine2(gfx, rowMaxWidth(s_l2_top, s_l2_h), &l2);
-  displayFontApply(gfx, displayFontScale());
+  displayFontApply(gfx, displayFontTabular(displayFontScale()));
   const int l2_w = lineWidth(gfx, l2);
   drawLine(gfx, l2, radar::kCenterX - l2_w / 2, s_l2_top, s_l2_h, accent, ink, dim);
   gfx.setTextDatum(TextDatum::TopLeft);
