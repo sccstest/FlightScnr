@@ -103,7 +103,8 @@ void buildAircraftFilter(JsonDocument& filter) {
       "geom_rate",    "alt_baro", "alt_geom",     "flight",      "hex",
       "t",            "r",        "dbFlags",      "category",    "squawk",
       "orig_icao",    "origin_icao", "dep_icao",  "from",
-      "dest_icao",    "destination_icao", "arr_icao", "to"};
+      "dest_icao",    "destination_icao", "arr_icao", "to",
+      "seen_pos"};
   for (const char* key : kKeepKeys) {
     el[key] = true;
   }
@@ -1008,6 +1009,9 @@ bool parseAircraftDoc(JsonDocument& doc, Aircraft* out, size_t* out_count,
     out[slot].nose_deg = pickNoseHeading(plane);
     out[slot].track_deg = pickTrackHeading(plane);
     out[slot].gs_knots = pickGroundSpeed(plane);
+    float seen_pos = 0.0f;
+    out[slot].seen_pos_s =
+        readJsonFloat(plane, "seen_pos", &seen_pos) && seen_pos > 0.0f ? seen_pos : 0.0f;
     fillTagFields(&out[slot], plane);
   }
 

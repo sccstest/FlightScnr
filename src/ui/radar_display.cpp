@@ -29,6 +29,7 @@
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
 #include "ui/overhead_sign.h"
 #endif
+#include "ui/plane_motion.h"
 #include "ui/radar_accent.h"
 #include "ui/radar_scale.h"
 #include "ui/radar_theme.h"
@@ -109,6 +110,7 @@ struct CachedAircraftMarker {
   uint16_t color = 0;
   uint8_t look = 0;        ///< bit0 highlighted, bit1 notable, bit2 emergency
   uint32_t text_hash = 0;  ///< both tag lines
+  float disp_track = 0.0f;  ///< icon heading as drawn (eases between polls on the 4C)
 };
 
 static_assert(services::adsb::kMaxAircraft <= label_layout::kMaxTargets,
@@ -408,6 +410,7 @@ struct PlaneView {
   int16_t short_w = 0;
   int32_t dist_sq = 0;
   float disp_track = 0.0f;
+  int8_t motion_slot = -1;   ///< plane_motion slot when gliding, else -1
   uint16_t base_color = 0;
   label_layout::Box tag_box{};  ///< empty when no tag is drawn
   TagText text;
@@ -710,10 +713,71 @@ void sortOrderFarFirst(uint8_t* order, size_t count) {
   }
 }
 
+/** Radius of the ring the beyond-range rim icons sit on. */
+int rimRadiusPx() {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  return radar::kCenterX - aircraft_symbol::compactHalfPx() - ui::sc(3);
+#else
+  return radar::kCenterX - radar::kBeyondRingScreenMarginPx;
+#endif
+}
+
+/** Screen position of a plane at east / north km from the map center: on the grid when
+ *  `inside`, else on the rim along its bearing. The one formula for polls and glide
+ *  frames, so both land on the same pixels. */
+void planeScreenPos(float east_km, float north_km, bool inside, float px_per_km, int rim_r,
+                    int16_t* x, int16_t* y) {
+  float ex = 0.0f;
+  float ny = 0.0f;
+  rotateEastNorthForFacing(east_km, north_km, &ex, &ny);
+  if (inside) {
+    *x = static_cast<int16_t>(radar::kCenterX + static_cast<int>(lroundf(ex * px_per_km)));
+    *y = static_cast<int16_t>(radar::kCenterY - static_cast<int>(lroundf(ny * px_per_km)));
+    return;
+  }
+  // The whole small icon stays on the glass, on the rim along its bearing.
+  const float angle_rad = atan2f(ex, ny);
+  *x = static_cast<int16_t>(radar::kCenterX + static_cast<int>(lroundf(sinf(angle_rad) * rim_r)));
+  *y = static_cast<int16_t>(radar::kCenterY - static_cast<int>(lroundf(cosf(angle_rad) * rim_r)));
+}
+
+/** Icon heading as drawn. Gliding planes snap it to the icon cache's 2-degree steps, so
+ *  a heading that eases between polls only redraws when the icon really turns. */
+float viewTrackDeg(float track_deg) {
+  const float t = displayTrackDeg(track_deg);
+  if (!config::kRadarSmoothMotion) {
+    return t;
+  }
+  const float q = 2.0f * static_cast<float>(lroundf(t * 0.5f));
+  return q >= 360.0f ? q - 360.0f : q;
+}
+
+/** What plane_motion's east / north are measured from: the map center. */
+uint32_t motionFrameSignature() {
+  const double c[2] = {services::map_center::latitude(), services::map_center::longitude()};
+  uint32_t h = 2166136261u;
+  const uint8_t* b = reinterpret_cast<const uint8_t*>(c);
+  for (size_t i = 0; i < sizeof(c); ++i) {
+    h = (h ^ b[i]) * 16777619u;
+  }
+  return h;
+}
+
+/** Ground vehicles and traffic on the ground hold still between polls. */
+bool mayGlide(const services::adsb::Aircraft& p) {
+  if (strcmp(p.alt, "GND") == 0) {
+    return false;
+  }
+  const char* c = p.category;
+  return !((c[0] == 'C' || c[0] == 'c') && (c[1] == '1' || c[1] == '2') && c[2] == '\0');
+}
+
 /**
  * Rebuild the per-plane views and place every visible tag as a set. Runs once per
  * ADS-B poll and on full rebuilds; region rebuilds (alert pulse, banner, toast)
- * reuse the result so their pixels match the rest of the frame exactly.
+ * reuse the result so their pixels match the rest of the frame exactly. With smooth
+ * motion, positions are where each plane is drawn right now (plane_motion), and glide
+ * frames in between move planes and their tags rigidly without re-placing tags.
  */
 void refreshPlaneViews() {
   initLabelMetrics();
@@ -723,11 +787,14 @@ void refreshPlaneViews() {
   const float outer_km = radar::scaleActive().label_km;
   const float px_per_km = static_cast<float>(radar::kGridOuterRadius) / outer_km;
   const float inner_max_km = innerRingMaxKm();
-#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
-  const int rim_r = radar::kCenterX - aircraft_symbol::compactHalfPx() - ui::sc(3);
-#else
-  const int rim_r = radar::kCenterX - radar::kBeyondRingScreenMarginPx;
-#endif
+  const int rim_r = rimRadiusPx();
+
+  // Identity per plane: label slots and motion both follow it across polls.
+  fillAircraftLabelKeys(planes, n);
+  const uint32_t now_ms = millis();
+  if (config::kRadarSmoothMotion) {
+    plane_motion::beginPass(now_ms, motionFrameSignature());
+  }
 
   s_view_count = 0;
   s_dot_order_count = 0;
@@ -742,33 +809,45 @@ void refreshPlaneViews() {
     float dy_km = 0.0f;
     float dist_km = 0.0f;
     localOffsetFromCenter(p.lat, p.lon, &dx_km, &dy_km, &dist_km);
+    float track_deg = p.track_deg;
+    int motion_slot = -1;
+    if (config::kRadarSmoothMotion) {
+      plane_motion::Input in;
+      in.key = s_aircraft_label_keys[i];
+      in.lat = p.lat;
+      in.lon = p.lon;
+      in.east_km = dx_km;
+      in.north_km = dy_km;
+      in.track_deg = p.track_deg;
+      in.gs_knots = p.gs_knots;
+      in.fix_age_ms = static_cast<uint32_t>(std::min(p.seen_pos_s, 600.0f) * 1000.0f);
+      in.may_glide = mayGlide(p);
+      motion_slot = plane_motion::update(in, now_ms);
+      if (motion_slot >= 0) {
+        const plane_motion::Pose pose = plane_motion::poseAt(motion_slot, now_ms);
+        dx_km = pose.east_km;
+        dy_km = pose.north_km;
+        dist_km = sqrtf(dx_km * dx_km + dy_km * dy_km);
+        track_deg = pose.track_deg;
+      }
+    }
     const bool inside = dist_km <= inner_max_km;
     if (!inside && dist_km < 0.01f) {
       continue;
     }
-    float ex = 0.0f;
-    float ny = 0.0f;
-    rotateEastNorthForFacing(dx_km, dy_km, &ex, &ny);
 
     PlaneView& v = s_views[s_view_count];
     v = PlaneView{};
     v.index = static_cast<uint16_t>(i);
     v.in_range = inside;
     v.beyond = !inside;
+    v.motion_slot = static_cast<int8_t>(motion_slot);
+    planeScreenPos(dx_km, dy_km, inside, px_per_km, rim_r, &v.x, &v.y);
     if (inside) {
-      v.x = static_cast<int16_t>(radar::kCenterX + static_cast<int>(lroundf(ex * px_per_km)));
-      v.y = static_cast<int16_t>(radar::kCenterY - static_cast<int>(lroundf(ny * px_per_km)));
       ++visible;
-    } else {
-      // The whole small icon stays on the glass, on the rim along its bearing.
-      const float angle_rad = atan2f(ex, ny);
-      v.x = static_cast<int16_t>(radar::kCenterX +
-                                 static_cast<int>(lroundf(sinf(angle_rad) * rim_r)));
-      v.y = static_cast<int16_t>(radar::kCenterY -
-                                 static_cast<int>(lroundf(cosf(angle_rad) * rim_r)));
     }
     v.dist_sq = distSqFromCenter(v.x, v.y);
-    v.disp_track = displayTrackDeg(p.track_deg);
+    v.disp_track = viewTrackDeg(track_deg);
     v.base_color = aircraftBaseColor(p);
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
     v.military = services::alert::typeColorsEnabled() &&
@@ -791,6 +870,9 @@ void refreshPlaneViews() {
     }
     ++s_view_count;
   }
+  if (config::kRadarSmoothMotion) {
+    plane_motion::endPass(now_ms);
+  }
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
   // May change the tag font (and invalidate the layer) before anything is measured.
@@ -812,7 +894,6 @@ void refreshPlaneViews() {
   if (ui::displayPrefsHideBlipDetails()) {
     label_layout::resolve(nullptr, 0, geom);
   } else {
-    fillAircraftLabelKeys(planes, n);
     // Static: keeps 64 targets off the loop task's stack.
     static label_layout::Target targets[services::adsb::kMaxAircraft];
     size_t target_count = 0;
@@ -857,6 +938,44 @@ void refreshPlaneViews() {
 /** Views for a region rebuild: false when they no longer match the aircraft list or
  *  settings (caller then does a full rebuild, which refreshes them). */
 bool planeViewsCurrent() { return s_views_valid && viewsSignature() == s_views_sig; }
+
+/**
+ * Glide frame: move every gliding plane to where it is right now, its tag rigidly
+ * with it (the layout is only re-solved per poll, so tags do not jitter). Inside /
+ * beyond, highlight, text and draw order stay as the last refresh decided them. True
+ * when any plane moved a pixel or its icon turned a step.
+ */
+bool animatePlaneViews(uint32_t now_ms) {
+  const float px_per_km =
+      static_cast<float>(radar::kGridOuterRadius) / radar::scaleActive().label_km;
+  const int rim_r = rimRadiusPx();
+  bool changed = false;
+  for (size_t i = 0; i < s_view_count; ++i) {
+    PlaneView& v = s_views[i];
+    if (v.motion_slot < 0) {
+      continue;
+    }
+    const plane_motion::Pose pose = plane_motion::poseAt(v.motion_slot, now_ms);
+    int16_t x = 0;
+    int16_t y = 0;
+    planeScreenPos(pose.east_km, pose.north_km, v.in_range, px_per_km, rim_r, &x, &y);
+    if (x != v.x || y != v.y) {
+      if (!v.tag_box.empty()) {
+        v.tag_box.x = static_cast<int16_t>(v.tag_box.x + (x - v.x));
+        v.tag_box.y = static_cast<int16_t>(v.tag_box.y + (y - v.y));
+      }
+      v.x = x;
+      v.y = y;
+      changed = true;
+    }
+    const float track = viewTrackDeg(pose.track_deg);
+    if (track != v.disp_track) {
+      v.disp_track = track;
+      changed = true;
+    }
+  }
+  return changed;
+}
 
 bool isAircraftInRange(const services::adsb::Aircraft& ac) {
   float dx_km = 0.0f;
@@ -2134,7 +2253,11 @@ PerfStat s_perf_full;
 PerfStat s_perf_region;
 PerfStat s_perf_blit;
 PerfStat s_perf_sweep;
+/** Glide frames that moved something: views, rebuild and blit together. */
+PerfStat s_perf_glide;
 uint64_t s_perf_blit_px = 0;
+/** Current glide frame interval (ms): stretched when frames get expensive. */
+unsigned long s_glide_interval_ms = config::kRadarGlideFrameMs;
 unsigned long s_perf_window_ms = 0;
 constexpr unsigned long kPerfLogMs = 60000;
 
@@ -2149,14 +2272,17 @@ void perfTick() {
   }
   Serial.printf(
       "[perf] radar %lus: full n=%u avg=%.1f max=%.1f ms | region n=%u avg=%.1f max=%.1f ms | "
-      "blit n=%u avg=%.1f max=%.1f ms %luk px | sweep n=%u avg=%.2f max=%.1f ms\n",
+      "blit n=%u avg=%.1f max=%.1f ms %luk px | sweep n=%u avg=%.2f max=%.1f ms | "
+      "glide n=%u avg=%.2f max=%.1f ms ivl=%lums\n",
       (now - s_perf_window_ms) / 1000UL, static_cast<unsigned>(s_perf_full.n),
       s_perf_full.avgMs(), s_perf_full.maxMs(), static_cast<unsigned>(s_perf_region.n),
       s_perf_region.avgMs(), s_perf_region.maxMs(), static_cast<unsigned>(s_perf_blit.n),
       s_perf_blit.avgMs(), s_perf_blit.maxMs(),
       static_cast<unsigned long>(s_perf_blit_px / 1000ULL), static_cast<unsigned>(s_perf_sweep.n),
-      s_perf_sweep.avgMs(), s_perf_sweep.maxMs());
+      s_perf_sweep.avgMs(), s_perf_sweep.maxMs(), static_cast<unsigned>(s_perf_glide.n),
+      s_perf_glide.avgMs(), s_perf_glide.maxMs(), s_glide_interval_ms);
   s_perf_full = PerfStat{};
+  s_perf_glide = PerfStat{};
   s_perf_region = PerfStat{};
   s_perf_blit = PerfStat{};
   s_perf_sweep = PerfStat{};
@@ -2801,6 +2927,7 @@ size_t collectAircraftMarkers(CachedAircraftMarker* markers, size_t max_markers)
     marker.look = static_cast<uint8_t>((v.highlighted ? 1 : 0) | (v.notable ? 2 : 0) |
                                        (v.emergency ? 4 : 0));
     marker.text_hash = tagTextHash(v.text);
+    marker.disp_track = v.disp_track;
   }
   return count;
 }
@@ -2836,7 +2963,8 @@ bool markerVisualChanged(const CachedAircraftMarker& prev,
   if (!prev.tag_box.sameAs(curr.tag_box)) {
     return true;
   }
-  if (fabsf(prev.plane.track_deg - curr.plane.track_deg) > 0.5f) {
+  // The icon as drawn: on the 4C it eases between polls in the icon cache's steps.
+  if (fabsf(prev.disp_track - curr.disp_track) > 0.5f) {
     return true;
   }
   if (strcmp(prev.plane.callsign, curr.plane.callsign) != 0) {
@@ -2912,27 +3040,74 @@ void savePrevAircraftMarkers() {
 
 /**
  * Bring the content sprite and the panel up to date with s_dirty: a region rebuild
- * when only some rects changed (alert pulse, ring blink, banner, toast), else a full
- * one. False when nothing could be rebuilt (no sprites).
+ * when only some rects changed (alert pulse, ring blink, banner, toast, gliding
+ * planes), else a full one. False when nothing could be rebuilt (no sprites).
+ *
+ * `glided`: s_dirty holds a glide frame (planes moved since the last poll, views
+ * current). A full rebuild then keeps those views (re-placing the tags here would make
+ * them jump between polls) and still pushes only the dirty rects.
  */
-bool rebuildAndBlitDirty() {
+bool rebuildAndBlitDirty(bool glided = false) {
   bool full = s_dirty.full || !s_content_base_valid;
   if (!full && !rebuildContentRegion(s_dirty)) {
     full = true;
   }
   if (full) {
-    if (!rebuildContentBase(true)) {
+    const bool keep_views = glided && !s_dirty.full && planeViewsCurrent();
+    if (!rebuildContentBase(!keep_views)) {
       return false;
     }
     // Views and the sign were refreshed: anything on screen may have moved.
-    s_dirty.full = true;
+    if (!keep_views) {
+      s_dirty.full = true;
+    }
   }
   blitRegionsToPanel(s_dirty);
-  if (full) {
+  if (full || glided) {
     savePrevAircraftMarkers();
   }
   s_dirty.clear();
   return true;
+}
+
+/**
+ * Smooth motion: every glide interval, move the planes to where they are now and
+ * mark each one that moved (old and new symbol + tag) dirty. True when something
+ * moved; the caller then rebuilds and blits with rebuildAndBlitDirty(true).
+ */
+bool glideTick(unsigned long now) {
+  if (!config::kRadarSmoothMotion) {
+    return false;
+  }
+  static unsigned long s_last_glide_ms = 0;
+  if (now - s_last_glide_ms < s_glide_interval_ms) {
+    return false;
+  }
+  // Only on top of a valid frame whose views match the aircraft list; anything else
+  // is a full rebuild first, which places the planes at their current spots anyway.
+  if (!s_views_valid || !s_content_ready || !s_content_base_valid || s_dirty.full ||
+      !planeViewsCurrent()) {
+    return false;
+  }
+  s_last_glide_ms = now;
+  if (!animatePlaneViews(static_cast<uint32_t>(now))) {
+    return false;
+  }
+  const size_t curr_count =
+      collectAircraftMarkers(s_current_aircraft_markers, services::adsb::kMaxAircraft);
+  addChangedMarkerBounds(s_current_aircraft_markers, curr_count, &s_dirty);
+  return true;
+}
+
+/** Stretch the glide interval so glide frames stay a small share of the loop: about
+ *  1/6 of the time (cost x 6), between kRadarGlideFrameMs and kRadarGlideFrameMaxMs. */
+void noteGlideCost(uint32_t us) {
+  s_perf_glide.add(us);
+  const unsigned long want = static_cast<unsigned long>(us) * 6UL / 1000UL;
+  unsigned long ivl = (s_glide_interval_ms + want) / 2;  // settle over a few frames
+  ivl = std::max(ivl, config::kRadarGlideFrameMs);
+  ivl = std::min(ivl, config::kRadarGlideFrameMaxMs);
+  s_glide_interval_ms = ivl;
 }
 
 }  // namespace
@@ -3052,8 +3227,12 @@ void radarDisplayRefreshSweep() {
     }
   }
 
+  // Gliding planes: their old and new spots join the dirty rects of this frame.
+  const uint32_t glide_t0 = micros();
+  const bool glided = glideTick(now);
+
   if (!s_dirty.empty() || !s_content_base_valid) {
-    if (!rebuildAndBlitDirty()) {
+    if (!rebuildAndBlitDirty(glided)) {
       if (config::kRadarResumeDebug) {
         static unsigned long s_last_rebuild_fail_ms = 0;
         const unsigned long now_ms = millis();
@@ -3068,6 +3247,9 @@ void radarDisplayRefreshSweep() {
       }
       return;
     }
+  }
+  if (glided) {
+    noteGlideCost(micros() - glide_t0);
   }
 
   if (draw_sweep) {
@@ -3227,6 +3409,31 @@ size_t radarDisplayInRangeAircraftCount() { return inRangeAircraftCount(); }
 size_t radarDisplayVisibleAircraftCount() { return visibleAircraftCount(); }
 
 bool radarDisplayIsInRange(const services::adsb::Aircraft& ac) { return isAircraftInRange(ac); }
+
+bool radarDisplayDrawnPosition(const services::adsb::Aircraft& ac, int* x, int* y) {
+  const services::adsb::Aircraft* planes = services::adsb::aircraftList();
+  const size_t n = services::adsb::aircraftCount();
+  if (!s_views_valid || planes == nullptr || x == nullptr || y == nullptr) {
+    return false;
+  }
+  for (size_t i = 0; i < s_sym_order_count; ++i) {
+    const PlaneView& v = s_views[s_sym_order[i]];
+    if (v.index >= n) {
+      continue;
+    }
+    const services::adsb::Aircraft& p = planes[v.index];
+    const bool same = (ac.hex[0] != '\0' && p.hex[0] != '\0')
+                          ? strcmp(ac.hex, p.hex) == 0
+                          : (ac.callsign[0] != '\0' ? strcmp(ac.callsign, p.callsign) == 0
+                                                    : ac.lat == p.lat && ac.lon == p.lon);
+    if (same) {
+      *x = v.x;
+      *y = v.y;
+      return true;
+    }
+  }
+  return false;
+}
 
 void radarDisplayInvalidateAircraft() {
   s_dirty.full = true;

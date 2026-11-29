@@ -24,6 +24,7 @@
 #include "ui/radar_scale.h"
 #include "ui/radar_theme.h"
 #include "ui/radar_accent.h"
+#include "ui/radar_display.h"
 #include "ui/ui_scale.h"
 #include "util/big_static.h"
 
@@ -1501,7 +1502,15 @@ void flightDetailSelectAtScreen(int16_t x, int16_t y) {
     const services::adsb::Aircraft& ac = s_planes[s_order[i]];
     int sx = 0;
     int sy = 0;
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+    // Where the radar draws it: planes glide between polls (and the drawn spot
+    // includes the Facing rotation). Falls back to the fix when it is not drawn.
+    if (!radarDisplayDrawnPosition(ac, &sx, &sy)) {
+      latLonToScreen(ac.lat, ac.lon, &sx, &sy);
+    }
+#else
     latLonToScreen(ac.lat, ac.lon, &sx, &sy);
+#endif
     const int dx = sx - x;
     const int dy = sy - y;
     const int d2 = dx * dx + dy * dy;
