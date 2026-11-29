@@ -953,8 +953,16 @@ TagInk tagInkForBackground(bool light_background) {
     ink.descend = tft.color565(radar::kTagAltDescendLightR, radar::kTagAltDescendLightG,
                                radar::kTagAltDescendLightB);
   } else {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+    // Dark maps (night map, Dark Matter): the owner is red-green colour blind, and the
+    // classic green name over amber type can read as one colour. Bright white over a
+    // softer light blue tells the two lines apart by lightness and by blue vs white.
+    ink.label = tft.color565(244, 247, 250);
+    ink.type = tft.color565(140, 185, 235);
+#else
     ink.label = tft.color565(radar::kTagTextDarkR, radar::kTagTextDarkG, radar::kTagTextDarkB);
     ink.type = tft.color565(radar::kTagTypeR, radar::kTagTypeG, radar::kTagTypeB);
+#endif
     ink.ascend =
         tft.color565(radar::kTagAltAscendR, radar::kTagAltAscendG, radar::kTagAltAscendB);
     ink.descend = tft.color565(radar::kTagAltDescendR, radar::kTagAltDescendG,
@@ -1593,9 +1601,10 @@ bool drawTagForView(const PlaneView& v, const hardware::RowClip* clip = nullptr)
   uint16_t type_ink = ink.type;
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
   if (v.notable) {
-    // Notable name in an ink no other tag line uses: white on dark maps, crimson on
+    // Notable name in an ink no other tag line uses: gold on dark maps, crimson on
     // light maps.
-    type_ink = light_bg ? tft.color565(190, 0, 60) : tft.color565(255, 255, 255);
+    // (Dark maps: gold, since plain tag names are white there.)
+    type_ink = light_bg ? tft.color565(190, 0, 60) : tft.color565(255, 205, 60);
   }
   if (s_draw->framebuffer() != nullptr) {
     const TagRender* r = tagRenderFor(v);
