@@ -124,6 +124,85 @@ void displayInit() {
   tft.setTextWrap(false);
 }
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+namespace {
+/** displaySleep() faded the backlight out and the panel sleeps when it is dark. */
+bool s_sleep_pending = false;
+/** The panel is in sleep mode (display off, backlight driver disabled). */
+bool s_asleep = false;
+constexpr uint32_t kSleepFadeMs = 450;
+constexpr uint32_t kWakeFadeMs = 450;
+
+void panelSleepNow() {
+  if (s_panel != nullptr) {
+    s_panel->displayOff();
+  }
+#if defined(LCD_BL_EN)
+  digitalWrite(LCD_BL_EN, LOW);
+#endif
+  s_asleep = true;
+}
+}  // namespace
+
+void displaySleep() {
+  if (s_asleep || s_sleep_pending) {
+    return;
+  }
+  s_sleep_pending = true;
+  hardware::displayBrightnessFadeTo(0, kSleepFadeMs);
+}
+
+void displayWake() {
+  if (!s_asleep) {
+    // Awake, or still fading out: turn around and fade up from where it is.
+    s_sleep_pending = false;
+    hardware::displayBrightnessFadeTo(hardware::displayBrightnessPercent(), kWakeFadeMs);
+    return;
+  }
+  s_sleep_pending = false;
+  hardware::displayBrightnessFadeTo(0, 0);  // start dark, then fade in once lit
+#if defined(LCD_BL_EN)
+  digitalWrite(LCD_BL_EN, HIGH);
+#endif
+  if (s_panel != nullptr) {
+    s_panel->displayOn();
+  }
+  s_asleep = false;
+  hardware::displayBrightnessFadeTo(hardware::displayBrightnessPercent(), kWakeFadeMs);
+}
+
+void displayTick() {
+  if (s_sleep_pending && !hardware::displayBrightnessFading()) {
+    s_sleep_pending = false;
+    panelSleepNow();
+  }
+}
+
+namespace hardware {
+
+uint16_t* panelScanoutBuffer() {
+  return s_bus != nullptr ? static_cast<P4FramebufferBus*>(s_bus)->panelBuffer() : nullptr;
+}
+
+void panelRedirectWrites(uint16_t* buf) {
+  if (s_bus != nullptr) {
+    static_cast<P4FramebufferBus*>(s_bus)->redirect(buf);
+  }
+}
+
+bool panelTakeTouched(int16_t* x0, int16_t* y0, int16_t* x1, int16_t* y1) {
+  return s_bus != nullptr &&
+         static_cast<P4FramebufferBus*>(s_bus)->takeTouched(x0, y0, x1, y1);
+}
+
+bool panelWaitVsync(uint32_t timeout_ms) {
+  return s_panel != nullptr && static_cast<Arduino_P4Dsi*>(s_panel)->waitVsync(timeout_ms);
+}
+
+}  // namespace hardware
+
+#else
+
 void displaySleep() {
   if (s_panel != nullptr) {
     s_panel->displayOff();
@@ -147,3 +226,7 @@ void displayWake() {
     s_panel->displayOn();
   }
 }
+
+void displayTick() {}
+
+#endif

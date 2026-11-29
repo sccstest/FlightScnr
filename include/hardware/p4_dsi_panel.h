@@ -54,6 +54,17 @@ class P4FramebufferBus : public Arduino_DataBus {
   void setWindow(int16_t x, int16_t y, uint16_t w, uint16_t h);
   /** Write back cached framebuffer rows touched since the last flush. */
   void flushDirty();
+  /**
+   * Send every later pixel write to `buf` (panel-sized, RGB565) instead of the
+   * scanned-out framebuffer; nullptr goes back to the panel. Screen effects
+   * (ui/screen_fx) use it so the app draws its next picture off-screen while the
+   * effect owns the visible framebuffer.
+   */
+  void redirect(uint16_t* buf);
+  /** The framebuffer the DSI scans out (never the redirect target). */
+  uint16_t* panelBuffer() const { return panel_fb_; }
+  /** Bounding box of every pixel window written since the last call; false if none. */
+  bool takeTouched(int16_t* x0, int16_t* y0, int16_t* x1, int16_t* y1);
 
   bool begin(int32_t speed = GFX_NOT_DEFINED, int8_t dataMode = GFX_NOT_DEFINED) override;
   void beginWrite() override;
@@ -76,7 +87,8 @@ class P4FramebufferBus : public Arduino_DataBus {
   inline void putPixel(uint16_t color);
   void markDirty(int16_t y0, int16_t y1);
 
-  uint16_t* fb_ = nullptr;
+  uint16_t* fb_ = nullptr;        // where writes land (panel_fb_ or a redirect)
+  uint16_t* panel_fb_ = nullptr;  // scanned out by the DSI
   uint16_t fb_w_ = 0;
   uint16_t fb_h_ = 0;
 
@@ -89,6 +101,11 @@ class P4FramebufferBus : public Arduino_DataBus {
 
   int16_t dirty_y0_ = INT16_MAX;
   int16_t dirty_y1_ = -1;
+  // Accumulated for takeTouched(): window x span and written rows.
+  int16_t touch_x0_ = INT16_MAX;
+  int16_t touch_x1_ = -1;
+  int16_t touch_y0_ = INT16_MAX;
+  int16_t touch_y1_ = -1;
   uint8_t write_depth_ = 0;
 
   bool have_msb_ = false;
@@ -108,6 +125,12 @@ class Arduino_P4Dsi : public Arduino_TFT {
   void Display_Brightness(uint8_t brightness) override;
 
   uint16_t* framebuffer() const { return fb_; }
+  /**
+   * Wait (up to timeout_ms) for the next VSYNC from the DPI controller, so a
+   * full-screen write that starts now stays ahead of the scan-out (no tear line).
+   * False on timeout, or right away when VSYNC events are unavailable.
+   */
+  bool waitVsync(uint32_t timeout_ms);
 
  protected:
   void tftInit() override;

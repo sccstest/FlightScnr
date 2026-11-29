@@ -13,6 +13,7 @@
 #include <esp_lcd_panel_ops.h>
 #include <esp_ldo_regulator.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 
 #include <algorithm>
@@ -24,6 +25,7 @@
 
 void P4FramebufferBus::attachFramebuffer(uint16_t* fb, uint16_t width, uint16_t height) {
   fb_ = fb;
+  panel_fb_ = fb;
   fb_w_ = width;
   fb_h_ = height;
   setWindow(0, 0, width, height);
@@ -42,6 +44,34 @@ void P4FramebufferBus::setWindow(int16_t x, int16_t y, uint16_t w, uint16_t h) {
 void P4FramebufferBus::markDirty(int16_t y0, int16_t y1) {
   if (y0 < dirty_y0_) dirty_y0_ = y0;
   if (y1 > dirty_y1_) dirty_y1_ = y1;
+  if (y0 < touch_y0_) touch_y0_ = y0;
+  if (y1 > touch_y1_) touch_y1_ = y1;
+  if (win_x0_ < touch_x0_) touch_x0_ = win_x0_;
+  if (win_x1_ > touch_x1_) touch_x1_ = win_x1_;
+}
+
+void P4FramebufferBus::redirect(uint16_t* buf) {
+  flushDirty();  // rows already written to the old target reach memory first
+  fb_ = buf != nullptr ? buf : panel_fb_;
+}
+
+bool P4FramebufferBus::takeTouched(int16_t* x0, int16_t* y0, int16_t* x1, int16_t* y1) {
+  const int16_t tx0 = std::max<int16_t>(0, touch_x0_);
+  const int16_t ty0 = std::max<int16_t>(0, touch_y0_);
+  const int16_t tx1 = std::min<int16_t>(static_cast<int16_t>(fb_w_ - 1), touch_x1_);
+  const int16_t ty1 = std::min<int16_t>(static_cast<int16_t>(fb_h_ - 1), touch_y1_);
+  touch_x0_ = INT16_MAX;
+  touch_y0_ = INT16_MAX;
+  touch_x1_ = -1;
+  touch_y1_ = -1;
+  if (tx1 < tx0 || ty1 < ty0) {
+    return false;
+  }
+  *x0 = tx0;
+  *y0 = ty0;
+  *x1 = tx1;
+  *y1 = ty1;
+  return true;
 }
 
 void P4FramebufferBus::flushDirty() {
@@ -197,6 +227,30 @@ void P4FramebufferBus::writePixels(uint16_t* data, uint32_t len) {
 // Arduino_P4Dsi
 // ---------------------------------------------------------------------------
 
+namespace {
+// Given by the DPI controller's VSYNC interrupt (about 130 per second at 80 MHz and
+// these porches); taken by waitVsync() when a screen effect wants to start a frame.
+SemaphoreHandle_t s_vsync_sem = nullptr;
+
+#if !defined(FLIGHTSCNR_SIM)
+IRAM_ATTR bool onDpiVsync(esp_lcd_panel_handle_t, esp_lcd_dpi_panel_event_data_t*, void*) {
+  BaseType_t woken = pdFALSE;
+  if (s_vsync_sem != nullptr) {
+    xSemaphoreGiveFromISR(s_vsync_sem, &woken);
+  }
+  return woken == pdTRUE;
+}
+#endif
+}  // namespace
+
+bool Arduino_P4Dsi::waitVsync(uint32_t timeout_ms) {
+  if (s_vsync_sem == nullptr) {
+    return false;
+  }
+  (void)xSemaphoreTake(s_vsync_sem, 0);  // drop a VSYNC that is already old
+  return xSemaphoreTake(s_vsync_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+}
+
 Arduino_P4Dsi::Arduino_P4Dsi(P4FramebufferBus* bus, int8_t rst, const P4DsiConfig& cfg)
     : Arduino_TFT(bus, rst, 0, true, cfg.width, cfg.height, 0, 0, 0, 0),
       fb_bus_(bus),
@@ -339,6 +393,25 @@ void Arduino_P4Dsi::tftInit() {
     Serial.printf("DSI: panel init failed: %s\n", esp_err_to_name(err));
     return;
   }
+
+#if !defined(FLIGHTSCNR_SIM)
+  // VSYNC events let screen effects (ui/screen_fx) start a full-screen write just
+  // as a new scan-out begins, so the write stays ahead of the beam (no tear line).
+  // Optional: without them the effects simply run unsynchronised.
+  if (s_vsync_sem == nullptr) {
+    s_vsync_sem = xSemaphoreCreateBinary();
+  }
+  if (s_vsync_sem != nullptr) {
+    esp_lcd_dpi_panel_event_callbacks_t cbs;
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.on_vsync = onDpiVsync;
+    if (esp_lcd_dpi_panel_register_event_callbacks(panel, &cbs, nullptr) != ESP_OK) {
+      Serial.println("DSI: no VSYNC events (screen effects run unsynchronised)");
+      vSemaphoreDelete(s_vsync_sem);
+      s_vsync_sem = nullptr;
+    }
+  }
+#endif
 
   void* fb = nullptr;
   err = esp_lcd_dpi_panel_get_frame_buffer(panel, 1, &fb);
