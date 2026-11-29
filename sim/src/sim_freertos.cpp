@@ -184,7 +184,9 @@ void startTimer(SimTimer* t, uint64_t us, bool periodic) {
       if (!t->running || t->generation != gen || sim::quitRequested()) return;
       t->args.callback(t->args.arg);
     } while (periodic);
-    t->running = false;
+    // A callback that re-armed its own one-shot timer (as on the device) started a newer
+    // generation: leave that one running.
+    if (t->generation == gen) t->running = false;
   }).detach();
 }
 }  // namespace

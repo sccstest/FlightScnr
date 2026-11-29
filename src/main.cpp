@@ -58,6 +58,7 @@
 #include "ui/radar_display.h"
 #include "ui/radar_scale.h"
 #include "ui/radar_theme.h"
+#include "ui/screen_fx.h"
 #include "ui/weather_screen.h"
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
 #include "services/sky_events.h"
@@ -796,6 +797,7 @@ void tickFlightDetailRouteEnrich() {
         Serial.printf("[detail] photo ready -> redraw %s\n",
                       cs != nullptr ? cs : "(none)");
       }
+      const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);  // photo fades in
       showFlightDetail();
     }
   }
@@ -810,6 +812,7 @@ void tickFlightDetailRouteEnrich() {
           Serial.printf("[detail] enrich ready -> redraw %s\n",
                         cs != nullptr ? cs : "(none)");
         }
+        const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);  // route fades in
         showFlightDetail();
         ui::flightDetailMarkEnrichRedrawn(ui::flightDetailSelectedCallsign());
       } else if (config::kSerialTraceDebug) {
@@ -925,6 +928,7 @@ void showDisclaimer() {
 }
 
 void beginBootDetailsSplash() {
+  const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
   g_screen = AppScreen::Details;
   g_boot_details_until_ms = millis() + config::kBootDetailsDurationMs;
   showDetails(true);
@@ -1044,6 +1048,8 @@ constexpr unsigned long kSkyEventTimeoutMs = 30000UL;
 #endif
 
 void returnToRadar(bool from_idle_timeout = false, bool manual_navigation = false) {
+  // Crossfade unless a swipe already set up a slide (the outer change wins).
+  const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
   const AppScreen from_screen = g_screen;
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
   if (from_screen == AppScreen::SkyEvent) {
@@ -1112,6 +1118,7 @@ void returnToRadar(bool from_idle_timeout = false, bool manual_navigation = fals
 }
 
 void returnToClockFromIdleTimeout() {
+  const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
   ui::clockSettingsResetFocus();
   inputDiscardPendingInteractions();
   g_screen = AppScreen::Clock;
@@ -1121,6 +1128,7 @@ void returnToClockFromIdleTimeout() {
 }
 
 void openSettingsFromRadar() {
+  const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
   ui::infoScreenResetToMain();
   g_screen = AppScreen::Settings;
   noteSecondaryActivity();
@@ -1135,6 +1143,7 @@ void showOrientationPreview() {
 }
 
 void openOrientationAdjust(int8_t first_delta) {
+  const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
   g_facing_saved_deg = ui::radar::facingDeg();
   if (first_delta != 0) {
     ui::radar::facingStep(first_delta);
@@ -1148,6 +1157,7 @@ void openOrientationAdjust(int8_t first_delta) {
 }
 
 void saveOrientationAdjust() {
+  const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
   ui::radar::persistFacingDeg();
   ui::infoScreenSetPage(ui::InfoSettingsPage::Display);
   g_screen = AppScreen::Settings;
@@ -1158,6 +1168,7 @@ void saveOrientationAdjust() {
 }
 
 void cancelOrientationAdjust() {
+  const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
   ui::radar::applyFacingDeg(g_facing_saved_deg);
   ui::infoScreenSetPage(ui::InfoSettingsPage::Display);
   g_screen = AppScreen::Settings;
@@ -1168,6 +1179,7 @@ void cancelOrientationAdjust() {
 }
 
 void openClockFromRadar() {
+  const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
   g_auto_idle_clock = false;
   g_hold_empty_radar = false;
   g_manual_radar_timed_visit = false;
@@ -1178,6 +1190,7 @@ void openClockFromRadar() {
 }
 
 void openClockFromIdleRadar() {
+  const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
   g_hold_empty_radar = false;
   g_manual_radar_timed_visit = false;
   g_auto_idle_clock = true;
@@ -1188,6 +1201,7 @@ void openClockFromIdleRadar() {
 }
 
 void openDetailsFromRadar() {
+  const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
   g_screen = AppScreen::Details;
   noteSecondaryActivity();
   showDetails();
@@ -1197,6 +1211,7 @@ void openDetailsFromRadar() {
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
 void openSkyEventFromRadar() {
+  const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
   ui::flightDetailReleaseSprite();
   inputDiscardPendingInteractions();  // a double tap on the banner must not close it again
   g_screen = AppScreen::SkyEvent;
@@ -1210,6 +1225,7 @@ void openSkyEventFromRadar() {
 #endif
 
 void openWeatherFromClock() {
+  const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
   g_screen = AppScreen::Weather;
   showWeather();
   Serial.println("Screen: weather");
@@ -1217,6 +1233,7 @@ void openWeatherFromClock() {
 }
 
 void openClockSettingsFromClock() {
+  const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
   ui::clockSettingsResetFocus();
   g_screen = AppScreen::ClockSettings;
   noteSecondaryActivity();
@@ -1240,6 +1257,7 @@ void openFlightDetailFromRadar(int16_t tap_x, int16_t tap_y, bool from_screen_ta
   } else {
     ui::flightDetailSelectClosest();
   }
+  const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
   g_screen = AppScreen::FlightDetail;
   noteSecondaryActivity();
   resetFlightDetailPageSettle();
@@ -1269,6 +1287,8 @@ void onFlightDetailStep(int8_t delta) {
     Serial.printf("[detail] encoder step %+d\n", static_cast<int>(delta));
   }
   if (ui::flightDetailCycle(delta)) {
+    // Taps and swipes set up a slide around this; anything else crossfades.
+    const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
     resetFlightDetailPageSettle();
     requestFlightDetailRouteEnrich(false);
     showFlightDetail();
@@ -1282,6 +1302,7 @@ void onRangeStep(int8_t delta) {
 
   // Several steps (a fast pinch gathered during a redraw) change the range once and
   // redraw once.
+  const float old_coverage_km = ui::radar::scaleActive().coverage_km;
   const int steps = delta > 0 ? delta : -delta;
   for (int i = 0; i < steps; ++i) {
     if (delta > 0) {
@@ -1303,8 +1324,15 @@ void onRangeStep(int8_t delta) {
       g_radar_full_draw_pending_since_ms = millis();
       return;
     }
-    PanelSession panel(tft);
-    ui::radarDisplayDraw();
+    // Eased zoom (4C): the new range draws off-screen, then the old view scales
+    // toward it and the sharp new frame takes over (ui/screen_fx).
+    const float new_coverage_km = ui::radar::scaleActive().coverage_km;
+    ui::fx::beginScreenChange();
+    {
+      PanelSession panel(tft);
+      ui::radarDisplayDraw();
+    }
+    ui::fx::endZoom(new_coverage_km > 0.0f ? old_coverage_km / new_coverage_km : 1.0f);
     noteRadarFullDrawComplete();
   }
 }
@@ -1347,6 +1375,13 @@ void handleNavigation() {
   if (swipe == SwipeNone) {
     return;
   }
+  // Whatever page this swipe opens slides in the way the finger moved (4C). The
+  // screen functions below crossfade on their own; this outer change wins.
+  const ui::fx::ScreenChange fx_change(
+      swipe == SwipeLeft    ? ui::fx::Transition::SlideLeft
+      : swipe == SwipeRight ? ui::fx::Transition::SlideRight
+      : swipe == SwipeUp    ? ui::fx::Transition::SlideUp
+                            : ui::fx::Transition::SlideDown);
 
   if (g_screen != AppScreen::Radar && g_screen != AppScreen::Clock &&
       g_screen != AppScreen::Weather) {
@@ -1592,15 +1627,18 @@ void tickOffHours() {
     }
     const auto mode = services::offhours::mode();
     if (mode == services::offhours::Mode::DisplayOff) {
-      displaySleep();
+      ui::fx::finishNow();
+      displaySleep();  // 4C: fades out, then the panel sleeps
       Serial.println("[offhours] entering night mode (display off)");
     } else {
+      const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
       g_screen = AppScreen::Clock;
       showClock();
-      hardware::displayBrightnessOverride(20);
+      hardware::displayBrightnessOverride(20);  // 4C: eased down to the night level
       Serial.println("[offhours] entering night mode (dim)");
     }
   } else if (was_active && !is_active) {
+    const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
     const auto mode = services::offhours::mode();
     if (mode == services::offhours::Mode::DisplayOff) {
       displayWake();
@@ -1741,9 +1779,14 @@ void handleInput() {
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
   // One-touch mute: long-press anywhere on the radar flips Alert Sound (settings
   // page 3). The touch that long-pressed produces no tap, so no flight detail opens.
-  if (inputConsumeLongPress(nullptr, nullptr) && g_screen == AppScreen::Radar) {
-    ui::radarDisplayShowSoundToast(hardware::buzzerToggleAlertSound());
-    return;
+  {
+    int16_t lx = 0;
+    int16_t ly = 0;
+    if (inputConsumeLongPress(&lx, &ly) && g_screen == AppScreen::Radar) {
+      ui::fx::touchFeedback(lx, ly);
+      ui::radarDisplayShowSoundToast(hardware::buzzerToggleAlertSound());
+      return;
+    }
   }
   if (g_screen == AppScreen::Radar) {
     ui::radarDisplayTickSoundOverlay();
@@ -1754,6 +1797,7 @@ void handleInput() {
     int16_t tx = 0;
     int16_t ty = 0;
     if (inputConsumeScreenTap(&tx, &ty)) {
+      ui::fx::touchFeedback(tx, ty);
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
       if (ui::sky::bannerHit(tx, ty)) {
         hardware::buzzerClick();
@@ -1801,7 +1845,13 @@ void handleInput() {
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
   if (g_screen == AppScreen::SkyEvent) {
-    if (inputConsumeScreenTap(nullptr, nullptr) || inputConsumeKnobTap()) {
+    int16_t tx = 0;
+    int16_t ty = 0;
+    const bool tapped = inputConsumeScreenTap(&tx, &ty);
+    if (tapped || inputConsumeKnobTap()) {
+      if (tapped) {
+        ui::fx::touchFeedback(tx, ty);
+      }
       hardware::buzzerClick();
       returnToRadar(false, true);
     }
@@ -1815,10 +1865,18 @@ void handleInput() {
     // No knob button — tap advances to the next aircraft (same as encoder +1).
     // Touch-only boards (4C): the left half steps back, the right half forward.
     int16_t tap_x = 0;
-    if (inputConsumeScreenTap(&tap_x, nullptr)) {
+    int16_t tap_y = 0;
+    if (inputConsumeScreenTap(&tap_x, &tap_y)) {
       noteSecondaryActivity();
+      ui::fx::touchFeedback(tap_x, tap_y);
 #if !FLIGHTSCNR_HAS_ENCODER
-      onFlightDetailStep(tap_x < config::kDisplayWidth / 2 ? -1 : 1);
+      {
+        // Right half = next aircraft: the page moves left, like turning a page.
+        const bool back = tap_x < config::kDisplayWidth / 2;
+        const ui::fx::ScreenChange fx_change(back ? ui::fx::Transition::SlideRight
+                                                  : ui::fx::Transition::SlideLeft);
+        onFlightDetailStep(back ? -1 : 1);
+      }
 #else
       onFlightDetailStep(1);
 #endif
@@ -1850,6 +1908,7 @@ void handleInput() {
         if (inputConsumeScreenTap(&tx, &ty)) {
           noteSecondaryActivity();
           hardware::buzzerClick();
+          ui::fx::touchFeedback(tx, ty);
           const int8_t step = ui::infoScreenTouch(tx, ty);
           if (step != 0 && ui::infoScreenFacingFocused()) {
             openOrientationAdjust(step);
@@ -1885,6 +1944,7 @@ void handleInput() {
         if (inputConsumeScreenTap(&tx, &ty)) {
           noteSecondaryActivity();
           hardware::buzzerClick();
+          ui::fx::touchFeedback(tx, ty);
           const int8_t step = ui::infoScreenTouch(tx, ty);
           if (step != 0) {
             ui::infoScreenHandleKnob(step);
@@ -1917,6 +1977,7 @@ void handleInput() {
         if (inputConsumeScreenTap(&tx, &ty)) {
           noteSecondaryActivity();
           hardware::buzzerClick();
+          ui::fx::touchFeedback(tx, ty);
           const int8_t step = ui::infoScreenTouch(tx, ty);
           if (step != 0) {
             ui::infoScreenHandleKnob(step);
@@ -1949,6 +2010,9 @@ void handleInput() {
       if (inputConsumeScreenTap(&tx, &ty)) {
         noteSecondaryActivity();
         const ui::MainPageTap tap = ui::infoScreenMainTap(tx, ty);
+        if (tap != ui::MainPageTap::None) {
+          ui::fx::touchFeedback(tx, ty);
+        }
         if (tap == ui::MainPageTap::ResetConfirmed) {
           hardware::buzzerClick();
           Serial.println("[wifi] reset confirmed on settings page 1");
@@ -1991,6 +2055,7 @@ void handleInput() {
       if (inputConsumeScreenTap(&tx, &ty)) {
         noteSecondaryActivity();
         hardware::buzzerClick();
+        ui::fx::touchFeedback(tx, ty);
         if (tx < config::kDisplayWidth / 3) {
           ui::radar::facingStep(-1);
           showOrientationPreview();
@@ -2031,6 +2096,7 @@ void handleInput() {
     int16_t ty = 0;
     if (inputConsumeScreenTap(&tx, &ty)) {
       if (ui::disclaimerScreenHitRemember(tx, ty)) {
+        ui::fx::touchFeedback(tx, ty);
         ui::disclaimerScreenToggleRemember();
         if (!ui::disclaimerScreenRememberChecked()) {
           // Unchecking cancels auto-continue and clears any stored acceptance.
@@ -2048,6 +2114,7 @@ void handleInput() {
         return;
       }
       if (ui::disclaimerScreenHitAccept(tx, ty)) {
+        ui::fx::touchFeedback(tx, ty);
         Serial.printf("[disclaimer] tap Accept @ %d,%d\n", tx, ty);
         acceptDisclaimerAndContinue();
         return;
@@ -2074,6 +2141,7 @@ void handleInput() {
       if (inputConsumeScreenTap(&tx, &ty)) {
         noteSecondaryActivity();
         hardware::buzzerClick();
+        ui::fx::touchFeedback(tx, ty);
         const int8_t step = ui::clockSettingsTouch(tx, ty);
         if (step != 0) {
           ui::clockSettingsHandleKnob(step);
@@ -2800,6 +2868,10 @@ void loop() {
   }
 #endif
   loopBody();
+  // Screen effects render their next frame after everything this pass drew; the
+  // backlight finishes a deferred sleep. Both return at once when nothing is moving.
+  ui::fx::tick();
+  displayTick();
 
   // A new OTA image boots "pending verify" and the bootloader rolls it back on any
   // reset before it is confirmed. Waiting for the first adsb.fi fetch (or 30 min) let
@@ -2840,6 +2912,7 @@ static void loopBody() {
         || inputConsumeLongPress(nullptr, nullptr)  // a held finger still wakes it
 #endif
     ) {
+      const ui::fx::ScreenChange fx_change(ui::fx::Transition::Crossfade);
       g_off_hours_active = false;
       if (services::offhours::mode() == services::offhours::Mode::DisplayOff) {
         displayWake();
