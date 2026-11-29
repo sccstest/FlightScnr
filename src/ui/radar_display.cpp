@@ -27,6 +27,7 @@
 #include "ui/aircraft_symbol.h"
 #include "ui/alert_flash.h"
 #include "ui/label_layout.h"
+#include "ui/look_prefs.h"
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
 #include "ui/overhead_sign.h"
 #endif
@@ -652,7 +653,9 @@ void drawTagForView(const PlaneView& v) {
   const bool light_bg = tagSitsOnLightBackground(v.tag_box);
   const TagInk ink = tagInkForBackground(light_bg);
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
-  drawTagHalo(v, anchor_x, line_h, light_bg);
+  if (ui::look::enabled(ui::look::Feature::TagHalos)) {
+    drawTagHalo(v, anchor_x, line_h, light_bg);
+  }
 #endif
 
   const TagText& text = v.text;
@@ -897,11 +900,17 @@ void planeScreenPos(float east_km, float north_km, bool inside, float px_per_km,
   *y = static_cast<int16_t>(radar::kCenterY - static_cast<int>(lroundf(cosf(angle_rad) * rim_r)));
 }
 
+/** Planes glide between polls (4C, unless switched off under Look): else each one
+ *  jumps to its new fix once per poll, as on the S3 boards. */
+bool smoothMotionOn() {
+  return config::kRadarSmoothMotion && ui::look::enabled(ui::look::Feature::SmoothMotion);
+}
+
 /** Icon heading as drawn. Gliding planes snap it to the icon cache's 2-degree steps, so
  *  a heading that eases between polls only redraws when the icon really turns. */
 float viewTrackDeg(float track_deg) {
   const float t = displayTrackDeg(track_deg);
-  if (!config::kRadarSmoothMotion) {
+  if (!smoothMotionOn()) {
     return t;
   }
   const float q = 2.0f * static_cast<float>(lroundf(t * 0.5f));
@@ -948,7 +957,8 @@ void refreshPlaneViews() {
   // Identity per plane: label slots and motion both follow it across polls.
   fillAircraftLabelKeys(planes, n);
   const uint32_t now_ms = millis();
-  if (config::kRadarSmoothMotion) {
+  const bool smooth = smoothMotionOn();
+  if (smooth) {
     plane_motion::beginPass(now_ms, motionFrameSignature());
   }
 
@@ -967,7 +977,7 @@ void refreshPlaneViews() {
     localOffsetFromCenter(p.lat, p.lon, &dx_km, &dy_km, &dist_km);
     float track_deg = p.track_deg;
     int motion_slot = -1;
-    if (config::kRadarSmoothMotion) {
+    if (smooth) {
       plane_motion::Input in;
       in.key = s_aircraft_label_keys[i];
       in.lat = p.lat;
@@ -1026,7 +1036,7 @@ void refreshPlaneViews() {
     }
     ++s_view_count;
   }
-  if (config::kRadarSmoothMotion) {
+  if (smooth) {
     plane_motion::endPass(now_ms);
   }
 
@@ -2524,7 +2534,8 @@ bool rebuildBackgroundSprite() {
   }
   const bool painted_rain =
       pixels != nullptr && services::rain::blendInto(pixels, radar::kSize, radar::kSize);
-  if (pixels != nullptr && (painted_map || painted_rain)) {
+  if (pixels != nullptr && (painted_map || painted_rain) &&
+      ui::look::enabled(ui::look::Feature::RimVignette)) {
     applyRimVignette(pixels, radar::kSize);
   }
 #else
@@ -3476,13 +3487,38 @@ bool rebuildAndBlitDirty(bool glided = false) {
   return true;
 }
 
+/** ui::look::revision() the radar's sprites, views and motion state were made for. */
+uint32_t s_look_revision = 0;
+
+/**
+ * A look switch changed (settings page on the device, or the web page while the radar
+ * shows): rebuild everything drawn with the old set. The background carries the rim
+ * shading and the map tone (the basemap keeps toned and plain decodes apart), the
+ * content carries plane shadows and tag halos, and the views carry the glide state.
+ * One compare per frame when nothing changed.
+ */
+void syncLookSwitches() {
+  const uint32_t rev = ui::look::revision();
+  if (rev == s_look_revision) {
+    return;
+  }
+  s_look_revision = rev;
+  // Turned off and on again later, planes must start from their fixes, not glide in
+  // from wherever they were drawn when it went off.
+  plane_motion::reset();
+  s_basemap_bg_stale = true;
+  s_dirty.full = true;
+  s_content_base_valid = false;
+  s_views_valid = false;
+}
+
 /**
  * Smooth motion: every glide interval, move the planes to where they are now and
  * mark each one that moved (old and new symbol + tag) dirty. True when something
  * moved; the caller then rebuilds and blits with rebuildAndBlitDirty(true).
  */
 bool glideTick(unsigned long now) {
-  if (!config::kRadarSmoothMotion) {
+  if (!smoothMotionOn()) {
     return false;
   }
   static unsigned long s_last_glide_ms = 0;
@@ -3550,6 +3586,7 @@ void radarDisplayRefreshSweep() {
   radar::scaleTick();
   perfTick();
   initPalette();
+  syncLookSwitches();
   {
     // The pill also follows the clock (first data arriving, planes leaving range);
     // a few checks a second is plenty.
@@ -3685,6 +3722,7 @@ void radarDisplayRefreshSweep() {
 void radarDisplayDraw() {
   initPalette();
   initLabelMetrics();
+  syncLookSwitches();  // the rebuild below then draws with the current switches
   syncStatusPill();
   s_dirty.clear();
   s_content_base_valid = false;

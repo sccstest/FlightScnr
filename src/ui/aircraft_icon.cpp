@@ -25,6 +25,7 @@
 #include "hardware/aa_raster.h"
 #include "hardware/plane_gfx.h"
 #include "services/adsb_client.h"
+#include "ui/look_prefs.h"
 
 namespace ui::aircraft_icon {
 namespace {
@@ -742,7 +743,11 @@ bool draw(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
     const int fb_h = gfx.framebufferHeight();
 #if FS_ICON_SHADOW
     // Shadow first, under the icon. Darkens what is already there (map, earlier planes).
-    const uint32_t peak = kShadowPeak * s_shadow_strength / 255u;
+    // The cached masks keep their shadow runs either way, so the switch (ui/look_prefs)
+    // takes effect on the next frame without rebuilding the cache.
+    const uint32_t peak = ui::look::enabled(ui::look::Feature::PlaneShadows)
+                              ? kShadowPeak * s_shadow_strength / 255u
+                              : 0u;
     if (shadow.runs > 0 && peak > 0) {
       const ShadowRun* runs = reinterpret_cast<const ShadowRun*>(shadow.data);
       const uint8_t* a = shadow.data + shadow.runs * sizeof(ShadowRun);

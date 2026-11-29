@@ -8,7 +8,8 @@ namespace ui {
  * Settings pages, in swipe order. Main is the "Status" page. The other names are
  * kept from the old four-page layout (main.cpp keys tap handling off them); what
  * each page holds is listed in info_screen.cpp. The 4C adds two pages so every
- * row is a finger-sized target.
+ * row is a finger-sized target, and three "Look" pages at the end with an on/off row
+ * for every ui::look::Feature.
  */
 enum class InfoSettingsPage : uint8_t {
   Main,
@@ -18,6 +19,9 @@ enum class InfoSettingsPage : uint8_t {
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
   Sound,   ///< "Sound & sky"
   Timers,  ///< "Screen timers"
+  LookPlanes,  ///< "Look: planes" (motion and plane switches)
+  LookTagsMap, ///< "Look: tags & map"
+  LookScreen,  ///< "Look: screen"
 #endif
 };
 
@@ -64,8 +68,8 @@ enum class MainPageTap : uint8_t {
  * Knob 1.8) the page has a "Reset Wi-Fi" button with a tap-again confirm, the touch
  * stand-in for the 5-second knob hold. Always None on boards with a knob button.
  *
- * main.cpp also sends taps here for the 4C's extra pages (Sound, Timers); those are
- * handled like infoScreenTouch() + infoScreenHandleKnob() and return Handled.
+ * main.cpp also sends taps here for the 4C's extra pages (Sound, Timers, Look);
+ * those are handled like infoScreenTouch() + infoScreenHandleKnob() and return Handled.
  */
 MainPageTap infoScreenMainTap(int16_t x, int16_t y);
 

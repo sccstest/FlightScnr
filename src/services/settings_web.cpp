@@ -41,6 +41,7 @@
 #include "services/rain_radar.h"
 #include "services/ota_github.h"
 #include "ui/display_prefs.h"
+#include "ui/look_prefs.h"
 #include "ui/radar_accent.h"
 #include "ui/radar_scale.h"
 #include "ui/radar_theme.h"
@@ -117,6 +118,8 @@ input::placeholder{color:#777;}
 .row2{display:grid;grid-template-columns:1fr 1fr;gap:.6rem;}
 @media(max-width:24rem){.row2{grid-template-columns:1fr;}}
 .chk{display:flex;align-items:center;gap:.6rem;border-bottom:1px solid rgba(120,120,120,.22);}
+.lk h3{font-size:.75rem;font-weight:600;color:var(--muted);text-transform:uppercase;
+letter-spacing:.06em;margin:.9rem 0 0;}
 .chk:last-of-type{border-bottom:none;}
 .chk label{margin:0;font-size:.9rem;color:var(--text);flex:1;padding:.75rem 0;min-height:2.9rem;}
 .switch{position:relative;width:2.6rem;height:1.5rem;flex:none;}
@@ -421,6 +424,47 @@ void appendRangeOptions(char* buf, size_t len, size_t* used) {
   }
 }
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+// "Radar look" switches in page order, grouped as on the device's Look pages
+// (info_screen.cpp): kLookGroups takes them in runs. Every ui::look::Feature once.
+using LookF = ui::look::Feature;
+constexpr LookF kLookOrder[] = {
+    LookF::PlaneShadows,      LookF::AltitudeShadows, LookF::OverheadMoment,
+    LookF::SmoothMotion,      LookF::PlaneFades,      LookF::HeadingLines,  LookF::Trails,
+    LookF::TagHalos,          LookF::ClimbArrows,     LookF::RouteOnTags,
+    LookF::MapTone,           LookF::DayNightMap,     LookF::Landmarks,
+    LookF::ScreenTransitions, LookF::TapRipple,       LookF::IdleGlow,      LookF::RimVignette};
+static_assert(sizeof(kLookOrder) / sizeof(kLookOrder[0]) ==
+                  static_cast<size_t>(ui::look::Feature::Count),
+              "every look switch needs a row on the web page");
+constexpr struct {
+  const char* title;
+  uint8_t count;
+} kLookGroups[] = {{"Planes", 3}, {"Motion", 4}, {"Tags", 3}, {"Map", 3}, {"Screen", 4}};
+
+/** The "Radar look" card: one switch per look feature, named by look::key(). */
+void appendLookCard(char* page, size_t len, size_t* used) {
+  appendRaw(page, len, used,
+            "<details class=\"card lk\"><summary><span class=\"ico\">&#10024;</span>"
+            "Radar look<span class=\"sum\">effects, each on or off</span>"
+            "<span class=\"chev\">&#9656;</span></summary><div class=\"body\">"
+            "<p class=\"note\">All on out of the box. Switch off any you do not like; the "
+            "radar redraws after Save. Also on the device: the Look settings pages.</p>"
+            "<input type=\"hidden\" name=\"look_form\" value=\"1\">");
+  constexpr size_t kLookN = sizeof(kLookOrder) / sizeof(kLookOrder[0]);
+  size_t i = 0;
+  for (const auto& g : kLookGroups) {
+    const int n = snprintf(page + *used, len - *used, "<h3>%s</h3>", g.title);
+    appendClamped(page, len, used, n);
+    for (uint8_t k = 0; k < g.count && i < kLookN; ++k, ++i) {
+      const LookF f = kLookOrder[i];
+      appendToggle(page, len, used, ui::look::key(f), ui::look::label(f), ui::look::enabled(f));
+    }
+  }
+  appendRaw(page, len, used, "</div></details>");
+}
+#endif
+
 void handleSettingsPage() {
   // No apikeys::load() here: the keys live in RAM (loaded at boot and at server
   // start; every save updates RAM too). Re-reading NVS per request raced the
@@ -592,6 +636,11 @@ void handleSettingsPage() {
   appendRaw(page, kSettingsPageCap, &used, "</details>");
 
   appendRaw(page, kSettingsPageCap, &used, "</div></details>");
+
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // ---------- Radar look card (ui/look_prefs switches) ----------
+  appendLookCard(page, kSettingsPageCap, &used);
+#endif
 
   // ---------- Map card (Carto / FAA VFR bake, made in the browser) ----------
   {
@@ -1595,6 +1644,9 @@ void handleSettingsPage() {
       " overhead_sign hide_airliners use_rain alert_notbl sky_launch sky_iss"
 #endif
       "').split(' ');"
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+      "document.querySelectorAll('.lk .switch input').forEach(function(e){IDS.push(e.id);});"
+#endif
       "var F=document.getElementById('fs-save'),dirty=window.fsDirty={},base={},last=null,"
       "quiet=0,seq=0,timer=null,saving=false;"
       // basemap_style is a choice for the next Make map, not a saved setting.
@@ -1788,6 +1840,14 @@ void handleSave() {
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
   services::sky::saveFromForm(s_server->arg("sky_launch").c_str(),
                               s_server->arg("sky_iss").c_str());
+  // Look switches: only when the form had the look card (an unchecked box is absent,
+  // so a post without the card would otherwise switch everything off).
+  if (s_server->hasArg("look_form")) {
+    for (uint8_t i = 0; i < static_cast<uint8_t>(ui::look::Feature::Count); ++i) {
+      const auto f = static_cast<ui::look::Feature>(i);
+      ui::look::setEnabled(f, s_server->hasArg(ui::look::key(f)));
+    }
+  }
 #endif
 
   Serial.printf("Settings web save (lat/lon %s)\n", loc_ok ? "ok" : "invalid");
@@ -2487,6 +2547,16 @@ void handleSettingsApi() {
       return;
     }
     used += static_cast<size_t>(sky_n);
+    for (uint8_t i = 0; i < static_cast<uint8_t>(ui::look::Feature::Count); ++i) {
+      const auto f = static_cast<ui::look::Feature>(i);
+      const int look_n = snprintf(s_api_buf + used, kApiCap - used, "\"%s\":%s,",
+                                  ui::look::key(f), ui::look::enabled(f) ? "true" : "false");
+      if (look_n <= 0 || static_cast<size_t>(look_n) >= kApiCap - used) {
+        s_server->send(500, "text/plain", "json overflow");
+        return;
+      }
+      used += static_cast<size_t>(look_n);
+    }
   }
 #endif
   const int tail_n = snprintf(
