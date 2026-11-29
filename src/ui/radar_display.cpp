@@ -37,7 +37,11 @@
 #include "ui/radar_scale.h"
 #include "ui/radar_theme.h"
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+#include "services/airport_lookup.h"
+#include "services/route_info.h"
+#include "services/route_lookup.h"
 #include "ui/sky_banner.h"
+#include "ui/tag_extras.h"
 #endif
 
 #include "hardware/gfx_log.h"
@@ -389,6 +393,11 @@ int aircraftSymbolHalfPx() {
 struct TagText {
   char line1[24] = "";
   char line2[32] = "";
+  /** 4C extras (see ui/tag_extras.h): a climb (+1) / descent (-1) arrow drawn after
+   *  line 1, and, when line 2 is a route ("TPA   JFK"), the origin's length, with the
+   *  arrow drawn in the gap after it. Part of the tag cache key like the lines. */
+  int8_t climb = 0;
+  uint8_t route_split = 0;
 };
 
 TagText tagText(const services::adsb::Aircraft& plane, const char* notable_tag) {
@@ -426,6 +435,8 @@ uint32_t tagTextHash(const TagText& t) {
     }
     h = (h ^ 0xFFu) * 16777619u;  // line break: "AB"+"C" differs from "A"+"BC"
   }
+  h = (h ^ static_cast<uint8_t>(t.climb)) * 16777619u;
+  h = (h ^ t.route_split) * 16777619u;
   return h;
 }
 
@@ -436,6 +447,103 @@ int tagLineHeight() {
   displayFontApply(tft, s_tag_style);
   return tft.fontHeight();
 }
+
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+// --- Tag extras: climb arrow and route (4C) -------------------------------------------
+// What each plane's tag extras need across polls, by label key: the climb arrow's
+// hysteresis state, and the route's display codes (the IATA lookup scans ~7k rows, so
+// it runs only when the plane's route changes). Twice the most planes at once, so a
+// plane that dropped out for a poll usually finds its entry again.
+
+struct TagExtrasMemo {
+  uint32_t key = 0;   ///< label key; 0 = free
+  uint32_t seen = 0;  ///< refresh pass that last used it
+  int8_t climb = 0;
+  char origin_raw[5] = "";  ///< route as found (plane fields or RAM route cache)
+  char dest_raw[5] = "";
+  char origin_code[5] = "";  ///< as shown (IATA, else ICAO)
+  char dest_code[5] = "";
+};
+constexpr size_t kTagExtrasMemoSize = 2 * services::adsb::kMaxAircraft;
+using TagExtrasMemoArray = TagExtrasMemo[kTagExtrasMemoSize];
+FS_BIG_STATIC(TagExtrasMemoArray, s_tag_extras_memo)
+#define s_tag_extras_memo FS_BIG_STATIC_REF(s_tag_extras_memo)
+uint32_t s_tag_extras_pass = 0;
+
+TagExtrasMemo& tagExtrasMemoFor(uint32_t key) {
+  TagExtrasMemo* victim = &s_tag_extras_memo[0];
+  for (TagExtrasMemo& m : s_tag_extras_memo) {
+    if (m.key == key && key != 0) {
+      m.seen = s_tag_extras_pass;
+      return m;
+    }
+    if (victim->key != 0 && (m.key == 0 || m.seen < victim->seen)) {
+      victim = &m;
+    }
+  }
+  *victim = TagExtrasMemo{};
+  victim->key = key;
+  victim->seen = s_tag_extras_pass;
+  return *victim;
+}
+
+/** The plane's route ends, from its own fields or else the RAM route cache (what the
+ *  flight detail already looked up this session: no network, no flash). */
+bool tagRouteEnds(const services::adsb::Aircraft& p, const char** origin, const char** dest,
+                  services::route::RouteInfo* scratch) {
+  if (p.route_origin[0] != '\0' && p.route_dest[0] != '\0') {
+    *origin = p.route_origin;
+    *dest = p.route_dest;
+    return true;
+  }
+  // Planes without a flight id carry their hex as the callsign: never in the cache.
+  if (p.callsign[0] == '\0' || strcmp(p.callsign, p.hex) == 0 ||
+      !services::route::peekRamRoute(p.callsign, scratch) || scratch->origin[0] == '\0' ||
+      scratch->dest[0] == '\0') {
+    return false;
+  }
+  *origin = scratch->origin;
+  *dest = scratch->dest;
+  return true;
+}
+
+/** Add the switched-on extras to a plane's tag text. Runs on every view refresh; the
+ *  climb state only moves when the rate does (tag_extras::climbState()). */
+void applyTagExtras(TagText* t, const services::adsb::Aircraft& p, uint32_t key, bool notable) {
+  TagExtrasMemo& m = tagExtrasMemoFor(key);
+  m.climb = tag_extras::climbState(m.climb, p.vert_rate_fpm,
+                                   p.vert_rate_fpm != services::adsb::kVertRateUnknown,
+                                   strcmp(p.alt, "GND") == 0);
+  if (t->line1[0] == '\0') {
+    return;
+  }
+  if (ui::look::enabled(ui::look::Feature::ClimbArrows)) {
+    t->climb = m.climb;
+  }
+  // A notable plane keeps its friendly name ("Hurricane Hunter") on line 2.
+  if (notable || !ui::look::enabled(ui::look::Feature::RouteOnTags)) {
+    return;
+  }
+  const char* origin = nullptr;
+  const char* dest = nullptr;
+  services::route::RouteInfo cached;
+  if (!tagRouteEnds(p, &origin, &dest, &cached)) {
+    return;
+  }
+  if (strcmp(m.origin_raw, origin) != 0 || strcmp(m.dest_raw, dest) != 0) {
+    snprintf(m.origin_raw, sizeof(m.origin_raw), "%s", origin);
+    snprintf(m.dest_raw, sizeof(m.dest_raw), "%s", dest);
+    services::airport::displayRouteCode(origin, m.origin_code, sizeof(m.origin_code));
+    services::airport::displayRouteCode(dest, m.dest_code, sizeof(m.dest_code));
+  }
+  char line[sizeof(t->line2)];
+  const uint8_t split = tag_extras::formatRoute(m.origin_code, m.dest_code, line, sizeof(line));
+  if (split != 0) {
+    memcpy(t->line2, line, sizeof(line));
+    t->route_split = split;
+  }
+}
+#endif
 
 // --- Per-plane view cache --------------------------------------------------------
 // Everything a rebuild needs per plane, worked out once per ADS-B poll (and after a
@@ -542,6 +650,126 @@ bool tagSitsOnLightBackground(const label_layout::Box& box) {
 }
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+// --- Tag extras: where the arrows go ----------------------------------------------------
+// Both are drawn shapes with 4-bit coverage, blended in the tag ink like glyph pixels.
+// Every place that draws, caches, halos or bounds a tag places them with
+// tagExtrasLayout(), so all of those agree pixel for pixel. Order as drawn: line 1, its
+// climb arrow, line 2, the route arrow.
+
+/** Glyph metrics of the tag font the arrows scale with. */
+tag_extras::Metrics tagExtrasMetrics(const AaFont* f) {
+  tag_extras::Metrics m;
+  if (f == nullptr) {
+    return m;
+  }
+  auto glyph = [f](char c) -> const AaGlyph* {
+    const uint8_t u = static_cast<uint8_t>(c);
+    return u >= f->first && u <= f->last ? &f->glyph[u - f->first] : nullptr;
+  };
+  if (const AaGlyph* h = glyph('H')) {
+    m.cap_h = -h->yOffset;
+  }
+  if (const AaGlyph* sp = glyph(' ')) {
+    m.space_adv = sp->xAdvance;
+  }
+  return m;
+}
+
+/** Px from the top of a line's ink (where TopLeft / TopRight put y) to its baseline. */
+int tagLineAscent(const AaFont* f, const char* text) {
+  int asc = 0;
+  for (const char* p = text; f != nullptr && *p != '\0'; ++p) {
+    const uint8_t u = static_cast<uint8_t>(*p);
+    if (u < f->first || u > f->last) {
+      continue;
+    }
+    const AaGlyph& g = f->glyph[u - f->first];
+    if (g.width > 0 && g.height > 0) {
+      asc = std::max(asc, -static_cast<int>(g.yOffset));
+    }
+  }
+  return asc;
+}
+
+struct TagExtrasLayout {
+  int line1_dx = 0;  ///< added to line 1's anchor: a left tag's arrow takes the anchor side
+  tag_extras::Shape climb;
+  tag_extras::Shape route;
+};
+
+/** The arrows of v's tag with line 1 anchored at (ax, y) as drawTagForView() anchors
+ *  it (line 2 at y + line_h). `g` has the tag style applied. */
+TagExtrasLayout tagExtrasLayout(const PlaneGfx& g, const PlaneView& v, int ax, int y) {
+  TagExtrasLayout out;
+  const TagText& t = v.text;
+  const AaFont* f = s_tag_style.font;
+  if (f == nullptr || (t.climb == 0 && t.route_split == 0)) {
+    return out;
+  }
+  const tag_extras::Metrics m = tagExtrasMetrics(f);
+  if (t.climb != 0 && t.line1[0] != '\0') {
+    // End of line 1: after the text on a right-hand tag, at the edge facing the plane
+    // (text moved over) on a left-hand one.
+    const int w1 = g.textWidth(t.line1);
+    const int left = v.tag_on_right ? ax + w1 + tag_extras::climbGapPx(m)
+                                    : ax - tag_extras::climbWidthPx(m);
+    out.line1_dx = v.tag_on_right ? 0 : -tag_extras::climbExtraPx(m);
+    out.climb = tag_extras::climbArrow(t.climb, left, y + tagLineAscent(f, t.line1), m);
+  }
+  if (t.route_split != 0 && v.tag_tier == label_layout::kTierFull && t.line2[0] != '\0') {
+    char origin[sizeof(t.line2)];
+    memcpy(origin, t.line2, t.route_split);
+    origin[t.route_split] = '\0';
+    const char* dest = t.line2 + t.route_split + tag_extras::kRouteGapLen;
+    const int w2 = g.textWidth(t.line2);
+    const int ink_left = v.tag_on_right ? ax : ax - w2;
+    out.route = tag_extras::routeArrow(ink_left + g.textWidth(origin),
+                                       ink_left + w2 - g.textWidth(dest),
+                                       y + v.line_h + tagLineAscent(f, t.line2), m);
+  }
+  return out;
+}
+
+/** Line 1 width as laid out: the text plus its climb arrow. */
+int tagLine1Width(const PlaneGfx& g, const TagText& t) {
+  if (t.line1[0] == '\0') {
+    return 0;
+  }
+  const int w = g.textWidth(t.line1);
+  return t.climb != 0 ? w + tag_extras::climbExtraPx(tagExtrasMetrics(s_tag_style.font)) : w;
+}
+
+/** forEachPixel() into an 8-bit halo grid, max-combined like stringCoverage(). */
+struct ShapeCoverage {
+  uint8_t* mask;
+  int w;
+  int h;
+};
+void shapeCoveragePixel(void* ctx, int x, int y, uint8_t a4) {
+  const ShapeCoverage* c = static_cast<const ShapeCoverage*>(ctx);
+  if (x < 0 || y < 0 || x >= c->w || y >= c->h) {
+    return;
+  }
+  uint8_t& d = c->mask[static_cast<size_t>(y) * c->w + x];
+  d = std::max<uint8_t>(d, static_cast<uint8_t>(a4 * 17));
+}
+
+/** forEachPixel() blended into a framebuffer in one ink, clipped as drawString() is. */
+struct ShapeBlend {
+  uint16_t* fb;
+  int w;
+  int h;
+  uint16_t ink;
+};
+void shapeBlendPixel(void* ctx, int x, int y, uint8_t a4) {
+  const ShapeBlend* c = static_cast<const ShapeBlend*>(ctx);
+  if (x < 0 || y < 0 || x >= c->w || y >= c->h) {
+    return;
+  }
+  uint16_t& d = c->fb[static_cast<size_t>(y) * c->w + x];
+  d = hardware::aa::blend565a4(c->ink, d, a4);
+}
+
 // --- Tag halo and cached tag rendering ------------------------------------------------
 // A soft glow of the map's paper colour behind tag text (white on light maps, black
 // on dark ones), like the labels on Google Maps: the text lifts off roads, water and
@@ -649,6 +877,7 @@ bool tagRenderMatches(const TagRender& e, const PlaneView& v) {
   return e.used && e.tier == v.tag_tier && e.on_right == v.tag_on_right &&
          e.box_w == v.tag_box.w && e.box_h == v.tag_box.h && e.line_h == v.line_h &&
          e.font == s_tag_style.font && e.tabular == s_tag_style.tabular &&
+         e.text.climb == v.text.climb && e.text.route_split == v.text.route_split &&
          strcmp(e.text.line1, v.text.line1) == 0 && strcmp(e.text.line2, v.text.line2) == 0;
 }
 
@@ -673,12 +902,16 @@ const uint8_t* buildTagHaloGrid(const PlaneView& v) {
   const int ax = (v.tag_on_right ? 0 : v.tag_box.w) + kTagHaloPad;
   const TagText& text = v.text;
   const bool line2 = v.tag_tier == label_layout::kTierFull && text.line2[0] != '\0';
+  const TagExtrasLayout extras = tagExtrasLayout(*s_draw, v, ax, kTagHaloPad);
   if (text.line1[0] != '\0') {
-    s_draw->stringCoverage(text.line1, ax, kTagHaloPad, a, w, h);
+    s_draw->stringCoverage(text.line1, ax + extras.line1_dx, kTagHaloPad, a, w, h);
   }
   if (line2) {
     s_draw->stringCoverage(text.line2, ax, kTagHaloPad + v.line_h, a, w, h);
   }
+  ShapeCoverage cover{a, w, h};
+  tag_extras::forEachPixel(extras.climb, shapeCoveragePixel, &cover);
+  tag_extras::forEachPixel(extras.route, shapeCoveragePixel, &cover);
   // Grow by one pixel (3x3 max), then blur twice: a solid rim right at the glyphs
   // that fades out over ~3 px.
   for (int y = 0; y < h; ++y) {
@@ -718,17 +951,21 @@ bool buildTagRender(TagRender* e, const PlaneView& v) {
   const TagText& text = v.text;
   const bool line2 = v.tag_tier == label_layout::kTierFull && text.line2[0] != '\0';
 
-  // The text, pixel by pixel in drawString()'s order.
+  // The text, pixel by pixel in drawString()'s order, and the arrows in the order
+  // drawTagTextUncached() blends them.
+  const TagExtrasLayout extras = tagExtrasLayout(*s_draw, v, ax, kTagHaloPad);
   TagTextCollect collect;
   if (text.line1[0] != '\0') {
     collect.line = 0;
-    s_draw->forEachStringPixel(text.line1, ax, kTagHaloPad, datum, collectTagTextPixel,
-                               &collect);
+    s_draw->forEachStringPixel(text.line1, ax + extras.line1_dx, kTagHaloPad, datum,
+                               collectTagTextPixel, &collect);
+    tag_extras::forEachPixel(extras.climb, collectTagTextPixel, &collect);
   }
   if (line2) {
     collect.line = 1;
     s_draw->forEachStringPixel(text.line2, ax, kTagHaloPad + v.line_h, datum,
                                collectTagTextPixel, &collect);
+    tag_extras::forEachPixel(extras.route, collectTagTextPixel, &collect);
   }
   if (collect.overflow) {
     return false;
@@ -889,15 +1126,35 @@ void drawTagTextUncached(const PlaneView& v, uint16_t ink1, uint16_t ink2) {
   const int anchor_x = v.tag_on_right ? v.tag_box.x : v.tag_box.x + v.tag_box.w;
   s_draw->setTextDatum(v.tag_on_right ? TextDatum::TopLeft : TextDatum::TopRight);
   const TagText& text = v.text;
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // The arrows blend into the framebuffer (every 4C radar target has one).
+  const TagExtrasLayout extras = tagExtrasLayout(*s_draw, v, anchor_x, v.tag_box.y);
+  ShapeBlend blend{s_draw->framebuffer(), s_draw->framebufferWidth(),
+                   s_draw->framebufferHeight(), ink1};
+  const int line1_x = anchor_x + extras.line1_dx;
+#else
+  const int line1_x = anchor_x;
+#endif
   if (text.line1[0] != '\0') {
     s_draw->setTextColor(ink1);
-    s_draw->drawString(text.line1, anchor_x, v.tag_box.y);
+    s_draw->drawString(text.line1, line1_x, v.tag_box.y);
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+    if (blend.fb != nullptr) {
+      tag_extras::forEachPixel(extras.climb, shapeBlendPixel, &blend);
+    }
+#endif
   }
   if (v.tag_tier != label_layout::kTierFull || text.line2[0] == '\0') {
     return;
   }
   s_draw->setTextColor(ink2);
   s_draw->drawString(text.line2, anchor_x, v.tag_box.y + line_h);
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  if (blend.fb != nullptr) {
+    blend.ink = ink2;
+    tag_extras::forEachPixel(extras.route, shapeBlendPixel, &blend);
+  }
+#endif
 }
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C) && defined(FLIGHTSCNR_SIM)
@@ -1361,19 +1618,38 @@ void setTagExtent(PlaneView& v) {
   displayFontApply(tft, s_tag_style);
   const TextDatum datum = v.tag_on_right ? TextDatum::TopLeft : TextDatum::TopRight;
   const int ax = v.tag_on_right ? 0 : v.tag_box.w;
-  auto add = [&](const char* text, int y) {
+  auto add = [&](const char* text, int dx, int y) {
     aircraft_icon::Extent ink{};
-    if (tft.stringInkBounds(text, static_cast<int16_t>(ax), static_cast<int16_t>(y), datum,
+    if (tft.stringInkBounds(text, static_cast<int16_t>(ax + dx), static_cast<int16_t>(y), datum,
                             &ink.x0, &ink.y0, &ink.x1, &ink.y1)) {
       e = unionExtent(e, ink);
     }
   };
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  const TagExtrasLayout extras = tagExtrasLayout(tft, v, ax, 0);
+  const int line1_dx = extras.line1_dx;
+  auto addShape = [&](const tag_extras::Shape& s) {
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    if (tag_extras::bounds(s, &x0, &y0, &x1, &y1)) {
+      e = unionExtent(e, aircraft_icon::Extent{static_cast<int16_t>(x0), static_cast<int16_t>(y0),
+                                               static_cast<int16_t>(x1), static_cast<int16_t>(y1)});
+    }
+  };
+#else
+  const int line1_dx = 0;
+#endif
   if (v.text.line1[0] != '\0') {
-    add(v.text.line1, 0);
+    add(v.text.line1, line1_dx, 0);
   }
   if (v.tag_tier == label_layout::kTierFull && v.text.line2[0] != '\0') {
-    add(v.text.line2, v.line_h);
+    add(v.text.line2, 0, v.line_h);
   }
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  addShape(extras.climb);
+  if (v.tag_tier == label_layout::kTierFull) {
+    addShape(extras.route);
+  }
+#endif
   v.tag_ext = e;
 }
 
@@ -1396,6 +1672,9 @@ void refreshPlaneViews() {
 
   // Identity per plane: label slots and motion both follow it across polls.
   fillAircraftLabelKeys(planes, n);
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  ++s_tag_extras_pass;
+#endif
   const uint32_t now_ms = millis();
   const bool smooth = smoothMotionOn();
   if (smooth) {
@@ -1471,6 +1750,9 @@ void refreshPlaneViews() {
     setSymbolExtent(v, p);
     if (inside) {
       v.text = tagText(p, notable_tag);
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+      applyTagExtras(&v.text, p, s_aircraft_label_keys[i], v.notable);
+#endif
       s_sym_order[s_sym_order_count++] = static_cast<uint8_t>(s_view_count);
     } else {
       s_dot_order[s_dot_order_count++] = static_cast<uint8_t>(s_view_count);
@@ -1490,7 +1772,11 @@ void refreshPlaneViews() {
   const int line_h = tagLineHeight();
   for (size_t s = 0; s < s_sym_order_count; ++s) {
     PlaneView& v = s_views[s_sym_order[s]];
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+    const int w1 = tagLine1Width(tft, v.text);  // with its climb arrow
+#else
     const int w1 = v.text.line1[0] != '\0' ? tft.textWidth(v.text.line1) : 0;
+#endif
     const int w2 = v.text.line2[0] != '\0' ? tft.textWidth(v.text.line2) : 0;
     v.full_w = static_cast<int16_t>(std::max(w1, w2));
     v.short_w = static_cast<int16_t>(w1);
