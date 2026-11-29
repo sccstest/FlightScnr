@@ -149,6 +149,19 @@ constexpr uint8_t kFactoryBasemapStyle = 0;  // dark
  *  per request, so 2s keeps us well under the ~1 req/s API limit. */
 constexpr unsigned long kTrafficPollIntervalMs = 2000;
 
+/** Planes glide between polls: each flies on along its track at its ground speed and
+ *  eases into the next fix instead of jumping (ui/plane_motion.h). 4C only: the S3
+ *  boards' QSPI panels cannot afford the extra partial redraws. */
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+constexpr bool kRadarSmoothMotion = true;
+#else
+constexpr bool kRadarSmoothMotion = false;
+#endif
+/** Glide frames at most this often (ms); the radar stretches it when frames get
+ *  expensive (many planes), down to one every kRadarGlideFrameMaxMs. */
+constexpr unsigned long kRadarGlideFrameMs = 45;
+constexpr unsigned long kRadarGlideFrameMaxMs = 200;
+
 /** ADS-B poll interval on flight detail when route enrichment is idle (ms). */
 constexpr unsigned long kAdsbFetchPollIntervalDetailMs = 10000UL;
 

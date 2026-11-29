@@ -48,6 +48,11 @@ size_t radarDisplayVisibleAircraftCount();
 /** True if aircraft is inside the outer range ring (drawn as a plane, not an edge blip). */
 bool radarDisplayIsInRange(const services::adsb::Aircraft& ac);
 
+/** Where the radar draws this aircraft's full symbol right now (it glides between polls
+ *  on the 4C, so this is not its last fix). False when it is not drawn as a full symbol
+ *  (hidden, beyond the ring, or the radar has no current layout). For tap hit tests. */
+bool radarDisplayDrawnPosition(const services::adsb::Aircraft& ac, int* x, int* y);
+
 /** Debug probes for [radar] resume diagnostics (kRadarResumeDebug). */
 bool radarDisplayDebugBgReady();
 bool radarDisplayDebugContentReady();
