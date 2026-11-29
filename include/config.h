@@ -252,6 +252,11 @@ constexpr unsigned long kFeedDownDnsFailMs = 20000UL;
  *  below kWifiDownGraceMs so the badge is painted before the first (blocking)
  *  reconnect attempt. */
 constexpr unsigned long kNoWifiBadgeAfterMs = 3000UL;
+/** During an outage ("No Wi-Fi" / "Flight data offline" showing) the last planes
+ *  glide on briefly (ui/plane_motion) and then hold; once the newest good data is
+ *  this old (ms) they are faded off the scope instead of sitting there frozen. A
+ *  short blip (under ~30 s) keeps them; the next good poll brings them back. */
+constexpr unsigned long kOutageClearAircraftMs = 45000UL;
 
 /** Defer radar SPI panel writes when largest contiguous block is below this.
  *  The ESP-IDF SPI master driver uses internal DMA descriptors; corrupted driver

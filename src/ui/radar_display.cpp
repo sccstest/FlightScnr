@@ -1194,10 +1194,21 @@ StatusPill wantedStatusPill() {
     default:
       break;
   }
-  if (services::adsb::lastFetchOkAgeMs() == UINT32_MAX) {
+  const uint32_t data_age_ms = services::adsb::lastFetchOkAgeMs();
+  if (data_age_ms == UINT32_MAX) {
     return StatusPill::Waiting;
   }
-  return visibleAircraftCount() == 0 ? StatusPill::Empty : StatusPill::None;
+  if (visibleAircraftCount() != 0) {
+    return StatusPill::None;
+  }
+  // Empty scope on old data (an outage just ended and cleared the stale planes, or
+  // the radar was off screen without polls): the sky is not known to be empty yet.
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  return data_age_ms >= config::kOutageClearAircraftMs ? StatusPill::Waiting
+                                                       : StatusPill::Empty;
+#else
+  return StatusPill::Empty;
+#endif
 }
 
 /** Whether the overhead sign's band is up (the pill then sits just above it). */

@@ -1359,6 +1359,16 @@ void fetchProcessReady(const bool enrich_routes) {
 
 void fetchConsume() { s_fetch_ready = false; }
 
+void clearAircraft() {
+  if (s_aircraft_mutex != nullptr) {
+    xSemaphoreTake(s_aircraft_mutex, portMAX_DELAY);
+  }
+  s_aircraft_count = 0;
+  if (s_aircraft_mutex != nullptr) {
+    xSemaphoreGive(s_aircraft_mutex);
+  }
+}
+
 void fetchWatchdog(unsigned long now_ms) {
   // Covers both an ADS-B fetch and a background job (weather, photo, rain, sky,
   // time zone, OTA check) running on the same worker.

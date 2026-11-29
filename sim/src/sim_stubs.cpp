@@ -36,6 +36,16 @@ bool wifiSetupConnect() {
     bootScreenShowConnected("Office Guest 5G", "192.168.1.42");
     delay(3000);
   }
+  if (WiFi.status() != WL_CONNECTED) {
+    // --offline / --wifi-down 0: like the device when no saved network answers at
+    // power-up, show the setup portal screen and let loop() keep retrying; the
+    // services (and disclaimer -> radar) start when the link comes up. (The device
+    // also tries each saved network for up to 45 s first, and reboots once the
+    // portal flow connects.)
+    Serial.println("[sim] Wi-Fi: offline at boot -> setup portal screen");
+    bootScreenShowPortalHint();
+    return false;
+  }
   Serial.println("[sim] Wi-Fi: using the PC's network");
   return true;
 }
