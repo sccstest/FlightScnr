@@ -283,7 +283,14 @@ struct MaskEntry {
  *  icon tip by under half a pixel, and lets a plane hold its cached mask in turns. */
 constexpr int kHeadingStepDeg = 2;
 constexpr int kHeadingSteps = 360 / kHeadingStepDeg;
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+// Gliding planes ease their heading through many 2-degree steps, and each smoothed
+// icon with its shadow costs ~3 ms to build on the P4: with 64 entries a busy sky
+// evicted and rebuilt ~7 icons a second. 256 entries is ~1 MB of PSRAM at most.
+constexpr size_t kMaskCacheSize = 256;
+#else
 constexpr size_t kMaskCacheSize = 64;
+#endif
 // ~1.5 KB of entries plus ~0.5 KB of runs each: all in PSRAM on the 4C.
 using MaskArray = MaskEntry[kMaskCacheSize];
 FS_BIG_STATIC(MaskArray, s_masks)
