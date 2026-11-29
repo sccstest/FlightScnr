@@ -79,12 +79,21 @@ void drawPlaneIcon(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t co
   fillTri(gfx, cx, cy, heading_deg, color, 0, fin, -2, ty, 2, ty);
 }
 
+/** Base side scaled by scale_pct (100 = as designed). */
+int scaledSide(int base_side, int scale_pct) {
+  if (scale_pct == 100 || scale_pct <= 0) {
+    return base_side;
+  }
+  return (base_side * scale_pct + 50) / 100;
+}
+
 bool drawWithOptionalIcon(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
                           const services::adsb::Aircraft* aircraft, int base_side,
                           const IconScale& fallback, const hardware::RowClip* clip) {
   if (aircraft != nullptr) {
     const uint8_t cat = aircraft_icon::resolveCategory(*aircraft);
-    if (aircraft_icon::draw(gfx, cx, cy, heading_deg, color, cat, base_side, clip)) {
+    if (aircraft_icon::draw(gfx, cx, cy, heading_deg, color, cat, base_side, clip,
+                            aircraft_icon::shadowBand(*aircraft))) {
       return true;
     }
   }
@@ -106,7 +115,7 @@ aircraft_icon::Extent extentWithFallback(float heading_deg,
   aircraft_icon::Extent icon{};
   if (aircraft != nullptr &&
       aircraft_icon::extent(aircraft_icon::resolveCategory(*aircraft), base_side, heading_deg,
-                            &icon) &&
+                            &icon, aircraft_icon::shadowBand(*aircraft)) &&
       icon.x1 > icon.x0 && icon.y1 > icon.y0) {
     e.x0 = std::min(e.x0, icon.x0);
     e.y0 = std::min(e.y0, icon.y0);
@@ -119,6 +128,8 @@ aircraft_icon::Extent extentWithFallback(float heading_deg,
 }  // namespace
 
 int radiusPx() { return 15; }
+
+int fullSidePx() { return kFullSidePx; }
 
 int compactHalfPx() { return (kCompactSidePx + 1) / 2; }
 
@@ -133,9 +144,10 @@ int compactReachPx() {
 }
 
 bool draw(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
-          const services::adsb::Aircraft* aircraft, const hardware::RowClip* clip) {
-  return drawWithOptionalIcon(gfx, cx, cy, heading_deg, color, aircraft, kFullSidePx, kFull,
-                              clip);
+          const services::adsb::Aircraft* aircraft, const hardware::RowClip* clip,
+          int scale_pct) {
+  return drawWithOptionalIcon(gfx, cx, cy, heading_deg, color, aircraft,
+                              scaledSide(kFullSidePx, scale_pct), kFull, clip);
 }
 
 bool drawCompact(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
@@ -144,8 +156,9 @@ bool drawCompact(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t colo
                               kCompact, clip);
 }
 
-aircraft_icon::Extent fullExtent(float heading_deg, const services::adsb::Aircraft* aircraft) {
-  return extentWithFallback(heading_deg, aircraft, kFullSidePx, kFull);
+aircraft_icon::Extent fullExtent(float heading_deg, const services::adsb::Aircraft* aircraft,
+                                 int scale_pct) {
+  return extentWithFallback(heading_deg, aircraft, scaledSide(kFullSidePx, scale_pct), kFull);
 }
 
 aircraft_icon::Extent compactExtent(float heading_deg,

@@ -790,6 +790,15 @@ bool approachingOverhead(const services::adsb::Aircraft& ac, float* t_sec, float
 }
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+bool lowOverheadPass(const services::adsb::Aircraft& ac, float* t_sec) {
+  bool ground = false;
+  const int ft = altitudeFeet(ac, &ground);
+  if (ground || ft < 0 || ft > kOverheadMaxAltFt) {
+    return false;
+  }
+  return approachingOverhead(ac, t_sec);
+}
+
 bool notableAlertEnabled() { return s_notable_enabled; }
 
 void toggleNotableAlert() {
