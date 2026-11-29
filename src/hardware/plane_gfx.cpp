@@ -612,24 +612,9 @@ void PlaneGfx::setTextWrap(bool wrap) {
 
 namespace {
 
-/** v / 15 for v <= 945 (63 * 15), exact: 4370 / 65536 overshoots 1/15 by less than
- *  1/15 / 4681, so the floor never moves. Avoids three real divides per pixel. */
-inline uint32_t div15(uint32_t v) { return (v * 4370u) >> 16; }
-
-/** (fg * a + bg * (15 - a)) / 15 per channel, 4-bit alpha. Same results as the old
- *  divide-by-15 version, so text looks exactly as before. */
+/** 4-bit text alpha, see hardware::aa::blend565a4() (shared with cached tag replay). */
 inline uint16_t blend565(uint16_t fg, uint16_t bg, uint8_t a4) {
-  if (a4 == 0) {
-    return bg;
-  }
-  if (a4 >= 15) {
-    return fg;
-  }
-  const uint32_t ia = 15u - a4;
-  const uint32_t r = div15(((fg >> 11) & 0x1Fu) * a4 + ((bg >> 11) & 0x1Fu) * ia);
-  const uint32_t g = div15(((fg >> 5) & 0x3Fu) * a4 + ((bg >> 5) & 0x3Fu) * ia);
-  const uint32_t b = div15((fg & 0x1Fu) * a4 + (bg & 0x1Fu) * ia);
-  return static_cast<uint16_t>((r << 11) | (g << 5) | b);
+  return hardware::aa::blend565a4(fg, bg, a4);
 }
 
 // ---- [perf] counters ------------------------------------------------------------
@@ -875,6 +860,11 @@ int PlaneGfx::fontHeight() const {
 
 void PlaneGfx::mapDatum(const char* text, int16_t x, int16_t y, int16_t* out_x,
                         int16_t* out_y) const {
+  mapDatumAs(datum_, text, x, y, out_x, out_y);
+}
+
+void PlaneGfx::mapDatumAs(TextDatum datum, const char* text, int16_t x, int16_t y,
+                          int16_t* out_x, int16_t* out_y) const {
   if (text == nullptr) {
     *out_x = x;
     *out_y = y;
@@ -896,7 +886,7 @@ void PlaneGfx::mapDatum(const char* text, int16_t x, int16_t y, int16_t* out_x,
     gfx_->getTextBounds(text, 0, 0, &x1, &y1, &w, &h);
   }
 
-  switch (datum_) {
+  switch (datum) {
     case TextDatum::TopLeft:
       *out_x = x - x1;
       *out_y = y - y1;
@@ -1164,6 +1154,82 @@ bool PlaneGfx::stringCoverage(const char* text, int16_t x, int16_t y, uint8_t* m
       }
     }
   }
+  return true;
+}
+
+template <typename Fn>
+void PlaneGfx::forEachAaGlyph(const char* text, int16_t x, int16_t y, TextDatum datum,
+                              Fn&& fn) const {
+  // Same placement as drawString() + drawAaString(): keep the two in step.
+  int16_t cx = x;
+  int16_t cy = y;
+  mapDatumAs(datum, text, x, y, &cx, &cy);
+  if (Arduino_TFT::pixelAlign2()) {
+    cx &= ~1;
+    cy &= ~1;
+  }
+  const int16_t tab = tabularAdvance();
+  for (const char* p = text; *p != '\0'; ++p) {
+    const uint8_t c = static_cast<uint8_t>(*p);
+    if (c < aa_font_->first || c > aa_font_->last) {
+      cx = static_cast<int16_t>(cx + aa_font_->yAdvance / 2);
+      continue;
+    }
+    const AaGlyph& g = aa_font_->glyph[c - aa_font_->first];
+    const bool tab_digit = tab > 0 && c >= '0' && c <= '9';
+    const int16_t advance = tab_digit ? tab : static_cast<int16_t>(g.xAdvance);
+    const int16_t shift = tab_digit ? static_cast<int16_t>((tab - g.xAdvance) / 2) : 0;
+    if (g.width > 0 && g.height > 0) {
+      fn(static_cast<int16_t>(cx + shift + g.xOffset), static_cast<int16_t>(cy + g.yOffset), g);
+    }
+    cx = static_cast<int16_t>(cx + advance);
+  }
+}
+
+bool PlaneGfx::forEachStringPixel(const char* text, int16_t x, int16_t y, TextDatum datum,
+                                  StringPixelFn fn, void* ctx) const {
+  if (aa_font_ == nullptr || text == nullptr || fn == nullptr) {
+    return false;
+  }
+  forEachAaGlyph(text, x, y, datum, [&](int16_t ox, int16_t oy, const AaGlyph& g) {
+    const uint8_t* bm = aa_font_->bitmap + g.bitmapOffset;
+    size_t bit_i = 0;
+    for (int row = 0; row < g.height; ++row) {
+      for (int col = 0; col < g.width; ++col, ++bit_i) {
+        const uint8_t byte = bm[bit_i >> 1];
+        const uint8_t a4 = (bit_i & 1) ? static_cast<uint8_t>(byte & 0x0F)
+                                       : static_cast<uint8_t>(byte >> 4);
+        if (a4 != 0) {
+          fn(ctx, ox + col, oy + row, a4);
+        }
+      }
+    }
+  });
+  return true;
+}
+
+bool PlaneGfx::stringInkBounds(const char* text, int16_t x, int16_t y, TextDatum datum,
+                               int16_t* x0, int16_t* y0, int16_t* x1, int16_t* y1) const {
+  if (aa_font_ == nullptr || text == nullptr) {
+    return false;
+  }
+  int lo_x = 0x7FFF;
+  int lo_y = 0x7FFF;
+  int hi_x = -0x7FFF;
+  int hi_y = -0x7FFF;
+  forEachAaGlyph(text, x, y, datum, [&](int16_t ox, int16_t oy, const AaGlyph& g) {
+    lo_x = std::min<int>(lo_x, ox);
+    lo_y = std::min<int>(lo_y, oy);
+    hi_x = std::max<int>(hi_x, ox + g.width);
+    hi_y = std::max<int>(hi_y, oy + g.height);
+  });
+  if (lo_x >= hi_x || lo_y >= hi_y) {
+    return false;
+  }
+  *x0 = static_cast<int16_t>(lo_x);
+  *y0 = static_cast<int16_t>(lo_y);
+  *x1 = static_cast<int16_t>(hi_x);
+  *y1 = static_cast<int16_t>(hi_y);
   return true;
 }
 

@@ -1,5 +1,6 @@
 #include "ui/aircraft_symbol.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include "hardware/plane_gfx.h"
@@ -78,16 +79,41 @@ void drawPlaneIcon(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t co
   fillTri(gfx, cx, cy, heading_deg, color, 0, fin, -2, ty, 2, ty);
 }
 
-void drawWithOptionalIcon(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
+bool drawWithOptionalIcon(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
                           const services::adsb::Aircraft* aircraft, int base_side,
-                          const IconScale& fallback) {
+                          const IconScale& fallback, const hardware::RowClip* clip) {
   if (aircraft != nullptr) {
     const uint8_t cat = aircraft_icon::resolveCategory(*aircraft);
-    if (aircraft_icon::draw(gfx, cx, cy, heading_deg, color, cat, base_side)) {
-      return;
+    if (aircraft_icon::draw(gfx, cx, cy, heading_deg, color, cat, base_side, clip)) {
+      return true;
     }
   }
+  if (clip != nullptr) {
+    return false;  // the vector symbol cannot be clipped
+  }
   drawPlaneIcon(gfx, cx, cy, heading_deg, color, fallback);
+  return true;
+}
+
+aircraft_icon::Extent extentWithFallback(float heading_deg,
+                                         const services::adsb::Aircraft* aircraft,
+                                         int base_side, const IconScale& fallback) {
+  // The vector V: strokes up to the nose (plus its tip triangle), 1.4 px half width,
+  // smoothed edges. Kept in the extent in case the icon cannot be drawn after all.
+  const int r = fallback.nose_y + 4;
+  aircraft_icon::Extent e{static_cast<int16_t>(-r), static_cast<int16_t>(-r),
+                          static_cast<int16_t>(r + 1), static_cast<int16_t>(r + 1)};
+  aircraft_icon::Extent icon{};
+  if (aircraft != nullptr &&
+      aircraft_icon::extent(aircraft_icon::resolveCategory(*aircraft), base_side, heading_deg,
+                            &icon) &&
+      icon.x1 > icon.x0 && icon.y1 > icon.y0) {
+    e.x0 = std::min(e.x0, icon.x0);
+    e.y0 = std::min(e.y0, icon.y0);
+    e.x1 = std::max(e.x1, icon.x1);
+    e.y1 = std::max(e.y1, icon.y1);
+  }
+  return e;
 }
 
 }  // namespace
@@ -106,15 +132,25 @@ int compactReachPx() {
   return reach;
 }
 
-void draw(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
-          const services::adsb::Aircraft* aircraft) {
-  drawWithOptionalIcon(gfx, cx, cy, heading_deg, color, aircraft, kFullSidePx, kFull);
+bool draw(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
+          const services::adsb::Aircraft* aircraft, const hardware::RowClip* clip) {
+  return drawWithOptionalIcon(gfx, cx, cy, heading_deg, color, aircraft, kFullSidePx, kFull,
+                              clip);
 }
 
-void drawCompact(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
-                 const services::adsb::Aircraft* aircraft) {
-  drawWithOptionalIcon(gfx, cx, cy, heading_deg, color, aircraft, kCompactSidePx,
-                       kCompact);
+bool drawCompact(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
+                 const services::adsb::Aircraft* aircraft, const hardware::RowClip* clip) {
+  return drawWithOptionalIcon(gfx, cx, cy, heading_deg, color, aircraft, kCompactSidePx,
+                              kCompact, clip);
+}
+
+aircraft_icon::Extent fullExtent(float heading_deg, const services::adsb::Aircraft* aircraft) {
+  return extentWithFallback(heading_deg, aircraft, kFullSidePx, kFull);
+}
+
+aircraft_icon::Extent compactExtent(float heading_deg,
+                                    const services::adsb::Aircraft* aircraft) {
+  return extentWithFallback(heading_deg, aircraft, kCompactSidePx, kCompact);
 }
 
 }  // namespace ui::aircraft_symbol
