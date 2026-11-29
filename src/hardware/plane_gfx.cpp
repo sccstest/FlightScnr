@@ -1027,6 +1027,56 @@ void PlaneGfx::drawString(const char* text, int16_t x, int16_t y) {
   }
 }
 
+bool PlaneGfx::stringCoverage(const char* text, int16_t x, int16_t y, uint8_t* mask,
+                              int mask_w, int mask_h) const {
+  if (aa_font_ == nullptr || text == nullptr || mask == nullptr) {
+    return false;
+  }
+  int16_t cx = x;
+  int16_t cy = y;
+  mapDatum(text, x, y, &cx, &cy);
+  if (Arduino_TFT::pixelAlign2()) {
+    cx &= ~1;
+    cy &= ~1;
+  }
+  for (const char* p = text; *p != '\0'; ++p) {
+    const uint8_t c = static_cast<uint8_t>(*p);
+    if (c < aa_font_->first || c > aa_font_->last) {
+      cx = static_cast<int16_t>(cx + aa_font_->yAdvance / 2);
+      continue;
+    }
+    const AaGlyph& g = aa_font_->glyph[c - aa_font_->first];
+    const int gw = g.width;
+    const int gh = g.height;
+    const int ox = cx + g.xOffset;
+    const int oy = cy + g.yOffset;
+    cx = static_cast<int16_t>(cx + g.xAdvance);
+    if (gw <= 0 || gh <= 0) {
+      continue;
+    }
+    const uint8_t* bm = aa_font_->bitmap + g.bitmapOffset;
+    const int c0 = std::max(0, -ox);
+    const int c1 = std::min(gw, mask_w - ox);
+    const int r0 = std::max(0, -oy);
+    const int r1 = std::min(gh, mask_h - oy);
+    for (int row = r0; row < r1; ++row) {
+      uint8_t* dst = mask + static_cast<size_t>(oy + row) * static_cast<size_t>(mask_w) +
+                     static_cast<size_t>(ox);
+      size_t bit_i = static_cast<size_t>(row) * static_cast<size_t>(gw) + static_cast<size_t>(c0);
+      for (int col = c0; col < c1; ++col, ++bit_i) {
+        const uint8_t byte = bm[bit_i >> 1];
+        const uint8_t a4 = (bit_i & 1) ? static_cast<uint8_t>(byte & 0x0F)
+                                       : static_cast<uint8_t>(byte >> 4);
+        const uint8_t a8 = static_cast<uint8_t>(a4 * 17);
+        if (a8 > dst[col]) {
+          dst[col] = a8;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 void PlaneGfx::startWrite() {
   if (gfx_ == nullptr) {
     return;

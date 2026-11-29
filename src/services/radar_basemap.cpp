@@ -115,7 +115,7 @@ RawJpeg s_raw[kRawCacheEntries];
 constexpr size_t kSlotPixels = static_cast<size_t>(kPixelSize) * static_cast<size_t>(kPixelSize);
 constexpr size_t kSlotBytes = kSlotPixels * sizeof(uint16_t);
 
-/** Cache LittleFS presence — exists()/open on a missing path spams VFS errors
+/** Cache LittleFS presence â€” exists()/open on a missing path spams VFS errors
  *  and was hit from every stalled radar full-draw retry. */
 enum class FileState : uint8_t { Unknown, Present, Absent };
 FileState s_file_state = FileState::Unknown;
@@ -356,7 +356,7 @@ bool filePresent() {
     noteFileAbsent();
     return false;
   }
-  // Single probe — ESP32 LittleFS.exists() opens the path and logs on miss.
+  // Single probe â€” ESP32 LittleFS.exists() opens the path and logs on miss.
   if (LittleFS.exists(kPath)) {
     noteFilePresent();
     return true;
@@ -372,7 +372,7 @@ void clearMetaIfOrphaned() {
   if (filePresent()) {
     return;
   }
-  // NVS says we have a bake but the JPEG is gone — stop retrying.
+  // NVS says we have a bake but the JPEG is gone â€” stop retrying.
   s_meta = {};
   persistMeta();
   if (s_enabled) {
@@ -422,7 +422,7 @@ bool softDecode(uint8_t* jpeg, size_t len, uint16_t* out) {
   s_draw_ctx.w = kPixelSize;
   s_draw_ctx.h = kPixelSize;
 
-  // JPEGDEC embeds large file/huffman buffers — keep it out of .bss / internal RAM.
+  // JPEGDEC embeds large file/huffman buffers â€” keep it out of .bss / internal RAM.
   void* jpeg_obj_mem = psramAlloc(sizeof(JPEGDEC));
   if (jpeg_obj_mem == nullptr) {
     s_draw_ctx.pixels = nullptr;
@@ -892,6 +892,56 @@ void hwSelfCheck(const uint8_t* jpeg, size_t len, const uint16_t* ref) {
 }
 #endif  // FS_BASEMAP_HW_JPEG
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+/**
+ * Map tone, once per decode: mute the map a little so the plane colours (tuned for a
+ * red-green colour-blind viewer) stand out against it. Light maps lose 10-20%
+ * of their saturation (Voyager's orange roads and green parks stop competing with
+ * orange airliners) and their white paper is eased down a touch, which also lets the
+ * white tag halos read as lifted. Dark Matter is near grey already: left as baked.
+ * The bake's own contrast / VFR wash settings still apply first.
+ */
+void applyMapTone(uint16_t* px, size_t n, Style style) {
+  uint32_t sat = 256;   // x/256 of the colour kept
+  uint32_t gain = 256;  // x/256 on every channel, then + lift
+  uint32_t lift = 0;
+  switch (style) {
+    case Style::Voyager:
+      sat = 218;
+      gain = 246;
+      lift = 5;
+      break;
+    case Style::Light:
+      sat = 230;
+      gain = 246;
+      lift = 5;
+      break;
+    case Style::Vfr:
+      sat = 205;
+      gain = 248;
+      lift = 4;
+      break;
+    case Style::Dark:
+    default:
+      return;
+  }
+  for (size_t i = 0; i < n; ++i) {
+    const uint32_t c = px[i];
+    const int32_t r = static_cast<int32_t>(((c >> 8) & 0xF8) | ((c >> 13) & 0x07));
+    const int32_t g = static_cast<int32_t>(((c >> 3) & 0xFC) | ((c >> 9) & 0x03));
+    const int32_t b = static_cast<int32_t>(((c << 3) & 0xF8) | ((c >> 2) & 0x07));
+    const int32_t y = (r * 77 + g * 150 + b * 29) >> 8;
+    auto tone = [&](int32_t v) -> uint32_t {
+      int32_t o = y + (((v - y) * static_cast<int32_t>(sat)) >> 8);
+      o = ((o * static_cast<int32_t>(gain)) >> 8) + static_cast<int32_t>(lift);
+      return static_cast<uint32_t>(o < 0 ? 0 : (o > 255 ? 255 : o));
+    };
+    px[i] = static_cast<uint16_t>(((tone(r) & 0xF8) << 8) | ((tone(g) & 0xFC) << 3) |
+                                  (tone(b) >> 3));
+  }
+}
+#endif
+
 /** Decode the bake at `path` (coverage `mi` miles) into a cache slot. */
 CacheSlot* decodeFileToSlot(const char* path, uint8_t mi) {
   const unsigned long t0 = millis();
@@ -1019,11 +1069,19 @@ CacheSlot* decodeFileToSlot(const char* path, uint8_t mi) {
     freeSlot(slot);
     return nullptr;
   }
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  const unsigned long t_tone = millis();
+  applyMapTone(slot->px, kSlotPixels, s_meta.style);
+  const unsigned long tone_ms = millis() - t_tone;
+#else
+  const unsigned long tone_ms = 0;
+#endif
   slot->valid = true;
   slot->mi = mi;
   slot->stamp = ++s_slot_clock;
-  Serial.printf("[basemap] decoded %dx%d jpeg=%uB decode_ms=%lu total_ms=%lu\n", kPixelSize,
-                kPixelSize, static_cast<unsigned>(len), decode_ms, millis() - t0);
+  Serial.printf("[basemap] decoded %dx%d jpeg=%uB decode_ms=%lu tone_ms=%lu total_ms=%lu\n",
+                kPixelSize, kPixelSize, static_cast<unsigned>(len), decode_ms, tone_ms,
+                millis() - t0);
   Serial.printf("[perf] decode ms=%lu read_ms=%lu hw=%d bake=%u mi file_cached=%d\n", decode_ms,
                 read_ms, used_hw ? 1 : 0, static_cast<unsigned>(mi), jpeg_cached ? 1 : 0);
   return slot;
@@ -1443,7 +1501,7 @@ bool blitRgb565(uint16_t* dst, int w, int h) {
   const uint8_t baked_mi = sourceMiles(live_mi);
   CacheSlot* slot = findSlot(baked_mi);
   if (slot == nullptr) {
-    // Never decode on the radar stall path while TLS is active / heap is low —
+    // Never decode on the radar stall path while TLS is active / heap is low â€”
     // JPEGDEC blocked the loop for ~18s in the field and left max_blk wedged.
     if (!heapOkToDecode()) {
       Serial.printf("[basemap] decode defer https=%d heap=%u max_blk=%u\n",
@@ -1543,12 +1601,12 @@ void statusText(char* buf, size_t len) {
     const uint8_t live_mi = ui::radar::scaleActiveMiles();
     if (live_mi > s_meta.range_miles) {
       snprintf(buf, len,
-               "Stored %s @ %u mi — live range %u mi exceeds bake (regenerate).",
+               "Stored %s @ %u mi â€” live range %u mi exceeds bake (regenerate).",
                style_name, static_cast<unsigned>(s_meta.range_miles),
                static_cast<unsigned>(live_mi));
     } else {
       snprintf(buf, len,
-               "Stored %s: %.4f,%.4f @ %u mi facing %u — does not match current "
+               "Stored %s: %.4f,%.4f @ %u mi facing %u â€” does not match current "
                "center/facing (regenerate).",
                style_name, s_meta.lat, s_meta.lon,
                static_cast<unsigned>(s_meta.range_miles),

@@ -23,6 +23,7 @@
 #include "services/rain_radar.h"
 #include "geo/flat_earth.h"
 #include "services/map_center.h"
+#include "ui/aircraft_icon.h"
 #include "ui/aircraft_symbol.h"
 #include "ui/alert_flash.h"
 #include "ui/label_layout.h"
@@ -485,6 +486,158 @@ bool tagSitsOnLightBackground(const label_layout::Box& box) {
   return ink.ascend;
 }
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+// --- Tag halo -----------------------------------------------------------------------
+// A soft glow of the map's paper colour behind tag text (white on light maps, black
+// on dark ones), like the labels on Google Maps: the text lifts off roads, water and
+// grid lines under it without a boxy backing. The halo is the text coverage grown by
+// a pixel and blurred, cached per tag text and layout (position independent), and
+// stays kTagHaloPad px around the tag box, inside tagBounds()' sc(6) padding.
+
+constexpr int kTagHaloPad = 4;
+static_assert(kTagHaloPad <= ui::sc(6), "halo must stay inside tagBounds()");
+constexpr uint32_t kTagHaloOpacityLight = 215;
+constexpr uint32_t kTagHaloOpacityDark = 170;
+
+struct TagHalo {
+  bool used = false;
+  uint32_t key = 0;
+  uint32_t stamp = 0;
+  int16_t w = 0;
+  int16_t h = 0;
+  uint8_t* px = nullptr;  ///< PSRAM, w * h alphas
+  size_t cap = 0;
+};
+constexpr size_t kTagHaloCacheSize = 48;
+TagHalo s_tag_halos[kTagHaloCacheSize];
+uint32_t s_tag_halo_clock = 0;
+uint8_t* s_tag_halo_tmp = nullptr;
+size_t s_tag_halo_tmp_cap = 0;
+
+uint32_t tagHaloKey(const PlaneView& v, int line_h) {
+  uint32_t h = tagTextHash(v.text);
+  const uint32_t parts[] = {static_cast<uint32_t>(v.tag_tier), v.tag_on_right ? 1u : 0u,
+                            static_cast<uint32_t>(v.tag_box.w), static_cast<uint32_t>(v.tag_box.h),
+                            static_cast<uint32_t>(line_h),
+                            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(s_tag_style.font))};
+  for (uint32_t p : parts) {
+    h = (h ^ p) * 16777619u;
+  }
+  return h;
+}
+
+/** Halo alphas for this tag, built on a miss; null when out of memory. */
+const TagHalo* tagHaloFor(const PlaneView& v, int anchor_x, int line_h) {
+  const uint32_t key = tagHaloKey(v, line_h);
+  const int w = v.tag_box.w + 2 * kTagHaloPad;
+  const int h = v.tag_box.h + 2 * kTagHaloPad;
+  if (w <= 0 || h <= 0) {
+    return nullptr;
+  }
+  ++s_tag_halo_clock;
+  TagHalo* victim = &s_tag_halos[0];
+  for (TagHalo& e : s_tag_halos) {
+    if (e.used && e.key == key && e.w == w && e.h == h) {
+      e.stamp = s_tag_halo_clock;
+      return &e;
+    }
+    if (!e.used) {
+      if (victim->used) {
+        victim = &e;
+      }
+    } else if (victim->used && e.stamp < victim->stamp) {
+      victim = &e;
+    }
+  }
+  const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+  if (n > victim->cap) {
+    heap_caps_free(victim->px);
+    victim->px = static_cast<uint8_t*>(heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    victim->cap = victim->px != nullptr ? n : 0;
+    victim->used = false;
+  }
+  if (n > s_tag_halo_tmp_cap) {
+    heap_caps_free(s_tag_halo_tmp);
+    s_tag_halo_tmp =
+        static_cast<uint8_t*>(heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    s_tag_halo_tmp_cap = s_tag_halo_tmp != nullptr ? n : 0;
+  }
+  if (victim->px == nullptr || s_tag_halo_tmp == nullptr) {
+    return nullptr;
+  }
+  uint8_t* a = victim->px;
+  uint8_t* b = s_tag_halo_tmp;
+  memset(a, 0, n);
+  // Same lines, datum and anchor as drawTagForView(), in halo-local pixels.
+  const int ax = anchor_x - v.tag_box.x + kTagHaloPad;
+  const TagText& text = v.text;
+  if (text.line1[0] != '\0') {
+    s_draw->stringCoverage(text.line1, ax, kTagHaloPad, a, w, h);
+  }
+  if (v.tag_tier == label_layout::kTierFull && text.line2[0] != '\0') {
+    s_draw->stringCoverage(text.line2, ax, kTagHaloPad + line_h, a, w, h);
+  }
+  // Grow by one pixel (3x3 max), then blur twice: a solid rim right at the glyphs
+  // that fades out over ~3 px.
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      uint8_t m = 0;
+      for (int yy = std::max(0, y - 1); yy <= std::min(h - 1, y + 1); ++yy) {
+        const uint8_t* row = a + static_cast<size_t>(yy) * w;
+        for (int xx = std::max(0, x - 1); xx <= std::min(w - 1, x + 1); ++xx) {
+          m = std::max(m, row[xx]);
+        }
+      }
+      b[static_cast<size_t>(y) * w + x] = m;
+    }
+  }
+  hardware::aa::boxBlur8(b, a, w, h, 1, true);
+  hardware::aa::boxBlur8(a, b, w, h, 1, false);
+  hardware::aa::boxBlur8(b, a, w, h, 1, true);
+  hardware::aa::boxBlur8(a, b, w, h, 1, false);
+  // Firm up the inner part so thin strokes get a full backing: alpha = 1.6 x blur.
+  for (size_t i = 0; i < n; ++i) {
+    a[i] = static_cast<uint8_t>(std::min<uint32_t>(255, (b[i] * 13u) >> 3));
+  }
+  victim->used = true;
+  victim->key = key;
+  victim->stamp = s_tag_halo_clock;
+  victim->w = static_cast<int16_t>(w);
+  victim->h = static_cast<int16_t>(h);
+  return victim;
+}
+
+void drawTagHalo(const PlaneView& v, int anchor_x, int line_h, bool light_bg) {
+  uint16_t* fb = s_draw->framebuffer();
+  if (fb == nullptr) {
+    return;
+  }
+  const TagHalo* halo = tagHaloFor(v, anchor_x, line_h);
+  if (halo == nullptr) {
+    return;
+  }
+  const uint16_t color = light_bg ? 0xFFFF : 0x0000;
+  const uint32_t opacity = light_bg ? kTagHaloOpacityLight : kTagHaloOpacityDark;
+  const int fb_w = s_draw->framebufferWidth();
+  const int fb_h = s_draw->framebufferHeight();
+  const int ox = v.tag_box.x - kTagHaloPad;
+  const int oy = v.tag_box.y - kTagHaloPad;
+  const int y0 = std::max(0, -oy);
+  const int y1 = std::min<int>(halo->h, fb_h - oy);
+  const int x0 = std::max(0, -ox);
+  const int x1 = std::min<int>(halo->w, fb_w - ox);
+  for (int y = y0; y < y1; ++y) {
+    const uint8_t* src = halo->px + static_cast<size_t>(y) * halo->w;
+    uint16_t* dst = fb + static_cast<size_t>(oy + y) * fb_w + ox;
+    for (int x = x0; x < x1; ++x) {
+      if (src[x] != 0) {
+        dst[x] = hardware::aa::blend565(color, dst[x], (src[x] * opacity) >> 8);
+      }
+    }
+  }
+}
+#endif
+
 void drawTagForView(const PlaneView& v) {
   applyTagStyle();
 
@@ -498,6 +651,9 @@ void drawTagForView(const PlaneView& v) {
   // the glyph transparent so the basemap shows through instead of a solid chip.
   const bool light_bg = tagSitsOnLightBackground(v.tag_box);
   const TagInk ink = tagInkForBackground(light_bg);
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  drawTagHalo(v, anchor_x, line_h, light_bg);
+#endif
 
   const TagText& text = v.text;
   if (text.line1[0] != '\0') {
@@ -2101,6 +2257,124 @@ bool rainLabelRect(IntRect* out) {
 }
 #endif
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+/**
+ * Rim vignette: darken the outer ~12% of the radius toward the round edge, so the map
+ * looks like it sits under curved glass. Baked into the background once per build,
+ * under the grid and labels (they stay crisp, like markings on the glass) and under
+ * the rim icons, which are drawn on top in the content sprite.
+ */
+constexpr int kVignetteStartPct = 88;
+constexpr uint32_t kVignetteMaxAlpha = 78;  // ~30% darker at the very edge
+
+void applyRimVignette(uint16_t* px, int size) {
+  const int cx = radar::kCenterX;
+  const int cy = radar::kCenterY;
+  const int r_out = cx + 1;
+  const int r_in = cx * kVignetteStartPct / 100;
+  const int r_in_sq = r_in * r_in;
+  const int r_out_sq = r_out * r_out;
+  constexpr int kShift = 6;  // LUT step in squared-distance units
+  static constexpr uint8_t kBayer4[16] = {8,   136, 40,  168, 200, 72,  232, 104,
+                                          56,  184, 24,  152, 248, 120, 216, 88};
+  constexpr int kLutSize = 1024;
+  static uint8_t lut[kLutSize];
+  static bool lut_ready = false;
+  const int lut_n = std::min(kLutSize, ((r_out_sq - r_in_sq) >> kShift) + 1);
+  if (!lut_ready) {
+    for (int i = 0; i < lut_n; ++i) {
+      const float d = sqrtf(static_cast<float>(r_in_sq + (i << kShift)));
+      float t = (d - static_cast<float>(r_in)) / static_cast<float>(cx - r_in);
+      t = std::min(1.0f, std::max(0.0f, t));
+      // Ease in: barely there at the start, steepest at the glass edge.
+      lut[i] = static_cast<uint8_t>(static_cast<float>(kVignetteMaxAlpha) * t * t + 0.5f);
+    }
+    lut_ready = true;
+  }
+  for (int y = std::max(0, cy - r_out); y <= std::min(size - 1, cy + r_out); ++y) {
+    const int dy = y - cy;
+    const int dy_sq = dy * dy;
+    if (dy_sq > r_out_sq) {
+      continue;
+    }
+    const int x_out = static_cast<int>(sqrtf(static_cast<float>(r_out_sq - dy_sq)));
+    const int x_in = dy_sq < r_in_sq
+                         ? static_cast<int>(sqrtf(static_cast<float>(r_in_sq - dy_sq)))
+                         : -1;
+    uint16_t* row = px + static_cast<size_t>(y) * static_cast<size_t>(size);
+    auto shade = [&](int dx_from, int dx_to) {
+      for (int dx = dx_from; dx <= dx_to; ++dx) {
+        const int x = cx + dx;
+        if (x < 0 || x >= size) {
+          continue;
+        }
+        const int d_sq = dx * dx + dy_sq;
+        if (d_sq < r_in_sq) {
+          continue;
+        }
+        const uint32_t k = 256u - lut[std::min(lut_n - 1, (d_sq - r_in_sq) >> kShift)];
+        // Scale each channel with 8-bit precision plus an ordered dither: a 565
+        // blend has 32 alpha steps, which shows as rings across a gradient this wide.
+        const uint32_t dith = kBayer4[((y & 3) << 2) | (x & 3)];
+        const uint32_t c = row[x];
+        const uint32_t r = (((c >> 11) & 0x1Fu) * k + dith) >> 8;
+        const uint32_t g = (((c >> 5) & 0x3Fu) * k + dith) >> 8;
+        const uint32_t b = ((c & 0x1Fu) * k + dith) >> 8;
+        row[x] = static_cast<uint16_t>((r << 11) | (g << 5) | b);
+      }
+    };
+    if (x_in < 0) {
+      shade(-x_out, x_out);
+    } else {
+      shade(-x_out, -x_in);
+      shade(x_in, x_out);
+    }
+  }
+}
+
+/** Mean luma of the background inside the grid circle (sparse sample). */
+uint8_t backgroundMeanLuma(const uint16_t* px, int size) {
+  const int cx = radar::kCenterX;
+  const int cy = radar::kCenterY;
+  const int r = radar::kGridOuterRadius;
+  uint32_t sum = 0;
+  uint32_t n = 0;
+  for (int y = cy - r; y <= cy + r; y += 9) {
+    for (int x = cx - r; x <= cx + r; x += 9) {
+      if (x < 0 || y < 0 || x >= size || y >= size) {
+        continue;
+      }
+      const int dx = x - cx;
+      const int dy = y - cy;
+      if (dx * dx + dy * dy > r * r) {
+        continue;
+      }
+      const uint16_t c = px[static_cast<size_t>(y) * static_cast<size_t>(size) + x];
+      const uint32_t r8 = ((c >> 11) & 0x1F) * 255u / 31u;
+      const uint32_t g8 = ((c >> 5) & 0x3F) * 255u / 63u;
+      const uint32_t b8 = (c & 0x1F) * 255u / 31u;
+      sum += (r8 * 77u + g8 * 150u + b8 * 29u) >> 8;
+      ++n;
+    }
+  }
+  return n == 0 ? 0 : static_cast<uint8_t>(sum / n);
+}
+
+/** Plane drop shadows at full strength on light maps, fading out on dark ones (a
+ *  shadow on near-black reads as nothing, or as a muddy smudge on dark grey). */
+uint8_t shadowStrengthForLuma(uint8_t luma) {
+  constexpr int kNone = 80;
+  constexpr int kFull = 170;
+  if (luma <= kNone) {
+    return 0;
+  }
+  if (luma >= kFull) {
+    return 255;
+  }
+  return static_cast<uint8_t>((luma - kNone) * 255 / (kFull - kNone));
+}
+#endif
+
 bool rebuildBackgroundSprite() {
   const unsigned long t0 = millis();
   if (!s_bg_ready) {
@@ -2127,6 +2401,9 @@ bool rebuildBackgroundSprite() {
   }
   const bool painted_rain =
       pixels != nullptr && services::rain::blendInto(pixels, radar::kSize, radar::kSize);
+  if (pixels != nullptr && (painted_map || painted_rain)) {
+    applyRimVignette(pixels, radar::kSize);
+  }
 #else
   const bool painted_rain = false;
 #endif
@@ -2155,6 +2432,12 @@ bool rebuildBackgroundSprite() {
   }
   s_label_mask_capture = false;
   s_content_base_valid = false;
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  if (pixels != nullptr) {
+    ui::aircraft_icon::setShadowStrength(
+        shadowStrengthForLuma(backgroundMeanLuma(pixels, radar::kSize)));
+  }
+#endif
   Serial.printf("[basemap] rebuild_bg painted=%d stale=%d cache=%d ms=%lu heap=%u\n",
                 painted_map ? 1 : 0, s_basemap_bg_stale ? 1 : 0,
                 services::basemap::cacheReady() ? 1 : 0, millis() - t0, ESP.getFreeHeap());

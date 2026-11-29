@@ -411,4 +411,31 @@ void fillConvex(const Target& t, const float* vx, const float* vy, int n, uint16
   }
 }
 
+void boxBlur8(const uint8_t* src, uint8_t* dst, int w, int h, int r, bool horizontal) {
+  const int lines = horizontal ? h : w;
+  const int len = horizontal ? w : h;
+  const int step = horizontal ? 1 : w;
+  const int line_step = horizontal ? w : 1;
+  const int div = 2 * r + 1;
+  for (int l = 0; l < lines; ++l) {
+    const uint8_t* in = src + static_cast<size_t>(l) * static_cast<size_t>(line_step);
+    uint8_t* out = dst + static_cast<size_t>(l) * static_cast<size_t>(line_step);
+    int sum = 0;
+    for (int i = 0; i <= r && i < len; ++i) {
+      sum += in[i * step];
+    }
+    for (int i = 0; i < len; ++i) {
+      out[i * step] = static_cast<uint8_t>((sum + div / 2) / div);
+      const int add = i + r + 1;
+      const int sub = i - r;
+      if (add < len) {
+        sum += in[add * step];
+      }
+      if (sub >= 0) {
+        sum -= in[sub * step];
+      }
+    }
+  }
+}
+
 }  // namespace hardware::aa

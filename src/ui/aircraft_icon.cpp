@@ -33,6 +33,20 @@ constexpr float kDegToRad = 0.01745329252f;
 /** Panel targets cannot blend: edge pixels at least this covered are drawn solid. */
 constexpr uint8_t kPanelLitAlpha = 96;
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+// Soft drop shadow under each icon on RAM targets, so planes read as floating above
+// the map. Built once per cached mask: the coverage is box-blurred twice (close to a
+// Gaussian), moved down-right (light from the upper left) and stored as runs of
+// per-pixel alpha. Pixels the icon covers solidly are left out.
+#define FS_ICON_SHADOW 1
+/** Shadow alpha where the blurred mask is solid, before setShadowStrength(). */
+constexpr uint32_t kShadowPeak = 92;
+/** Blue-black rather than pure black: reads as shade on the warm map tints. */
+constexpr uint16_t kShadowColor = (2 << 11) | (4 << 5) | 6;
+#else
+#define FS_ICON_SHADOW 0
+#endif
+
 void normalizeType(const char* in, char* out, size_t out_len) {
   if (out_len == 0) {
     return;
@@ -256,6 +270,13 @@ struct MaskEntry {
   Span* spans = nullptr;  // PSRAM
   uint16_t count = 0;
   uint16_t capacity = 0;
+#if FS_ICON_SHADOW
+  /** Shadow runs, then one alpha byte per run pixel (PSRAM, one allocation). */
+  uint8_t* shadow = nullptr;
+  uint16_t shadow_runs = 0;
+  uint32_t shadow_bytes = 0;
+  uint32_t shadow_capacity = 0;
+#endif
 };
 
 /** Headings are rounded to this many degrees: at most 1 degree off, which moves an
@@ -311,6 +332,147 @@ struct SpanView {
   const Span* end() const { return data + count; }
 };
 
+#if FS_ICON_SHADOW
+/** One shadow run relative to the icon center; its alpha bytes follow all runs. */
+struct ShadowRun {
+  int8_t dy;
+  int8_t x0;
+  uint8_t len;
+  uint8_t pad;
+};
+
+struct ShadowGeom {
+  int off_x;
+  int off_y;
+  int blur;  ///< box radius; applied twice, so the shadow spreads 2 * blur
+};
+
+/** Offset and softness scale with the icon: ~3 px / 2 px blur at the 52 px radar icon. */
+ShadowGeom shadowGeom(int base_side_px) {
+  const int off = std::max(1, (base_side_px * 6 + 50) / 100);
+  const int blur = std::max(1, (base_side_px + 12) / 25);
+  return ShadowGeom{std::max(1, off * 2 / 3), off, blur};
+}
+
+int shadowExtraReach(int base_side_px) {
+  const ShadowGeom g = shadowGeom(base_side_px);
+  return std::max(g.off_x, g.off_y) + 2 * g.blur;
+}
+
+/** Grow-only PSRAM scratch. No internal-RAM fallback: the shadow is optional, and
+ *  internal (DMA-capable) RAM is scarce on the 4C. */
+struct ByteBuf {
+  uint8_t* data = nullptr;
+  size_t cap = 0;
+  bool reserve(size_t n) {
+    if (n <= cap) {
+      return true;
+    }
+    void* mem = heap_caps_realloc(data, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (mem == nullptr) {
+      return false;
+    }
+    data = static_cast<uint8_t*>(mem);
+    cap = n;
+    return true;
+  }
+};
+ByteBuf s_cov;     ///< icon coverage, (2R+1)^2
+ByteBuf s_blur;    ///< shadow grid, two planes of (2R+1+4*blur)^2
+ByteBuf s_shadow;  ///< runs + alphas being built
+uint8_t s_shadow_strength = 255;
+
+/** Shadow runs for the coverage in s_cov (radius R) into s_shadow. Returns the run
+ *  count and sets *bytes, or -1 when out of memory / offsets overflow int8. */
+int buildShadow(int radius, const ShadowGeom& g, uint32_t* bytes) {
+  const int spread = 2 * g.blur;
+  const int n = 2 * radius + 1;
+  const int m = n + 2 * spread;  // grid side: coverage plus room to spread
+  const int reach = radius + spread + std::max(g.off_x, g.off_y);
+  if (reach > 127) {
+    return -1;
+  }
+  const size_t plane = static_cast<size_t>(m) * static_cast<size_t>(m);
+  if (!s_blur.reserve(plane * 2)) {
+    return -1;
+  }
+  uint8_t* a = s_blur.data;
+  uint8_t* b = s_blur.data + plane;
+  memset(a, 0, plane);
+  for (int y = 0; y < n; ++y) {
+    memcpy(a + static_cast<size_t>(y + spread) * m + spread, s_cov.data + static_cast<size_t>(y) * n,
+           static_cast<size_t>(n));
+  }
+  hardware::aa::boxBlur8(a, b, m, m, g.blur, true);
+  hardware::aa::boxBlur8(b, a, m, m, g.blur, false);
+  hardware::aa::boxBlur8(a, b, m, m, g.blur, true);
+  hardware::aa::boxBlur8(b, a, m, m, g.blur, false);
+
+  // Two passes: count, then write runs and alphas into one block.
+  constexpr uint8_t kMin = 14;  // below this the drawn alpha rounds to nothing
+  auto icon_solid = [&](int sx, int sy) {
+    // Icon coverage at screen offset (sx, sy) from the center.
+    if (sx < -radius || sx > radius || sy < -radius || sy > radius) {
+      return false;
+    }
+    return s_cov.data[static_cast<size_t>(sy + radius) * n + (sx + radius)] == 255;
+  };
+  int runs = 0;
+  size_t pixels = 0;
+  for (int pass = 0; pass < 2; ++pass) {
+    ShadowRun* out_runs = nullptr;
+    uint8_t* out_alpha = nullptr;
+    if (pass == 1) {
+      const size_t total = static_cast<size_t>(runs) * sizeof(ShadowRun) + pixels;
+      if (runs > 0xFFFF || !s_shadow.reserve(total == 0 ? 1 : total)) {
+        return -1;
+      }
+      out_runs = reinterpret_cast<ShadowRun*>(s_shadow.data);
+      out_alpha = s_shadow.data + static_cast<size_t>(runs) * sizeof(ShadowRun);
+      *bytes = static_cast<uint32_t>(total);
+      runs = 0;
+    }
+    for (int gy = 0; gy < m; ++gy) {
+      const int sy = gy - radius - spread + g.off_y;
+      int run_start = 0;
+      int run_len = 0;
+      for (int gx = 0; gx <= m; ++gx) {
+        const int sx = gx - radius - spread + g.off_x;
+        const uint8_t v = gx < m ? a[static_cast<size_t>(gy) * m + gx] : 0;
+        const bool keep = v >= kMin && !icon_solid(sx, sy);
+        if (keep && (run_len == 0 || run_len == 255)) {
+          if (run_len == 255) {
+            if (pass == 1) {
+              out_runs[runs] = ShadowRun{static_cast<int8_t>(sy), static_cast<int8_t>(run_start),
+                                         255, 0};
+            }
+            ++runs;
+          }
+          run_start = sx;
+          run_len = 0;
+        }
+        if (keep) {
+          if (pass == 1) {
+            *out_alpha++ = v;
+          } else {
+            ++pixels;
+          }
+          ++run_len;
+        } else if (run_len > 0) {
+          if (pass == 1) {
+            out_runs[runs] = ShadowRun{static_cast<int8_t>(sy), static_cast<int8_t>(run_start),
+                                       static_cast<uint8_t>(run_len), 0};
+          }
+          ++runs;
+          run_len = 0;
+        }
+      }
+    }
+  }
+  return runs;
+}
+#endif  // FS_ICON_SHADOW
+
 /** Drawn side for one icon: the base side times the icon's own scale. */
 int drawSide(int base_side_px, uint16_t scale_x100) {
   return std::max(8, static_cast<int>((base_side_px * static_cast<int>(scale_x100) + 50) / 100));
@@ -347,7 +509,8 @@ constexpr float kCoverHi = 150.0f;
 
 /** Build the runs for one (category, side, heading). Each screen pixel averages four
  *  bilinear samples of the 64 px mask (a 2x2 supersample), rotated into place. */
-void buildSpans(const uint8_t* alpha, int side, float heading_deg, SpanBuf* out) {
+void buildSpans(const uint8_t* alpha, int side, float heading_deg, SpanBuf* out,
+                uint8_t* cov) {
   out->clear();
   const float src_side = static_cast<float>(data::aircraft_icons::kIconSide);
   const float src_half = (src_side - 1.0f) * 0.5f;
@@ -409,6 +572,10 @@ void buildSpans(const uint8_t* alpha, int side, float heading_deg, SpanBuf* out)
           const float c = (sum * 0.25f - kCoverLo) / (kCoverHi - kCoverLo);
           a = c <= 0.0f ? 0 : (c >= 1.0f ? 255 : static_cast<uint8_t>(c * 255.0f + 0.5f));
         }
+        if (cov != nullptr) {
+          cov[static_cast<size_t>(dy + radius) * static_cast<size_t>(2 * radius + 1) +
+              static_cast<size_t>(dx + radius)] = a;
+        }
       }
       const bool solid = a == 255;
       if (solid && !in_run) {
@@ -426,10 +593,17 @@ void buildSpans(const uint8_t* alpha, int side, float heading_deg, SpanBuf* out)
   }
 }
 
-/** Cached runs for this icon, building (and evicting the least recently used) on a
- *  miss. False when the size is outside what a Span can hold or memory ran out. */
-bool masksFor(uint8_t category, const uint8_t* alpha, int side, int heading_step,
-              SpanView* view, bool* built) {
+struct ShadowView {
+  const uint8_t* data = nullptr;  ///< runs, then alphas
+  size_t runs = 0;
+};
+
+/** Cached runs for this icon (and its shadow on the 4C), building (and evicting the
+ *  least recently used) on a miss. False when the size is outside what a Span can
+ *  hold or memory ran out. */
+
+bool masksFor(uint8_t category, const uint8_t* alpha, int side, int base_side,
+              int heading_step, SpanView* view, ShadowView* shadow, bool* built) {
   *built = false;
   // Span offsets are int8: radius = (side + 1) / 2 + 1 must stay below 127.
   if (side > 240) {
@@ -442,6 +616,9 @@ bool masksFor(uint8_t category, const uint8_t* alpha, int side, int heading_step
         e.heading_step == heading_step) {
       e.stamp = s_mask_clock;
       *view = SpanView{e.spans, e.count};
+#if FS_ICON_SHADOW
+      *shadow = ShadowView{e.shadow, e.shadow_runs};
+#endif
       return true;
     }
     if (!e.used) {
@@ -452,11 +629,43 @@ bool masksFor(uint8_t category, const uint8_t* alpha, int side, int heading_step
       victim = &e;
     }
   }
-  buildSpans(alpha, side, static_cast<float>(heading_step * kHeadingStepDeg), &s_build);
+#if FS_ICON_SHADOW
+  const int radius = sampleRadius(side);
+  const size_t cov_bytes = static_cast<size_t>(2 * radius + 1) * static_cast<size_t>(2 * radius + 1);
+  uint8_t* cov = s_cov.reserve(cov_bytes) ? s_cov.data : nullptr;
+#else
+  (void)base_side;
+  (void)shadow;
+  uint8_t* const cov = nullptr;
+#endif
+  buildSpans(alpha, side, static_cast<float>(heading_step * kHeadingStepDeg), &s_build, cov);
   const size_t n = s_build.count;
   if (s_build.failed || n > 0xFFFF) {
     return false;
   }
+#if FS_ICON_SHADOW
+  // A shadow that cannot be built (no memory) is left out; the icon still draws.
+  uint32_t shadow_bytes = 0;
+  const int shadow_runs =
+      cov != nullptr ? buildShadow(radius, shadowGeom(base_side), &shadow_bytes) : -1;
+  victim->shadow_runs = 0;
+  if (shadow_runs > 0) {
+    if (shadow_bytes > victim->shadow_capacity) {
+      heap_caps_free(victim->shadow);
+      victim->shadow_capacity = 0;
+      victim->shadow = static_cast<uint8_t*>(
+          heap_caps_malloc(shadow_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+      if (victim->shadow != nullptr) {
+        victim->shadow_capacity = shadow_bytes;
+      }
+    }
+    if (victim->shadow != nullptr && shadow_bytes <= victim->shadow_capacity) {
+      memcpy(victim->shadow, s_shadow.data, shadow_bytes);
+      victim->shadow_runs = static_cast<uint16_t>(shadow_runs);
+      victim->shadow_bytes = shadow_bytes;
+    }
+  }
+#endif
   if (n > victim->capacity) {
     heap_caps_free(victim->spans);
     victim->spans = nullptr;
@@ -484,6 +693,9 @@ bool masksFor(uint8_t category, const uint8_t* alpha, int side, int heading_step
   victim->stamp = s_mask_clock;
   *built = true;
   *view = SpanView{victim->spans, victim->count};
+#if FS_ICON_SHADOW
+  *shadow = ShadowView{victim->shadow, victim->shadow_runs};
+#endif
   return true;
 }
 
@@ -510,7 +722,8 @@ bool draw(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
 
   bool built = false;
   SpanView view{nullptr, 0};
-  if (!masksFor(category, alpha, side, heading_step, &view, &built)) {
+  ShadowView shadow;
+  if (!masksFor(category, alpha, side, base_side_px, heading_step, &view, &shadow, &built)) {
     return false;  // absurd size or out of memory: caller draws the vector fallback
   }
   const uint32_t t_built = micros();
@@ -520,6 +733,31 @@ bool draw(PlaneGfx& gfx, int cx, int cy, float heading_deg, uint16_t color,
     // Sprite / offscreen canvas: write the runs straight into its pixels.
     const int fb_w = gfx.framebufferWidth();
     const int fb_h = gfx.framebufferHeight();
+#if FS_ICON_SHADOW
+    // Shadow first, under the icon. Darkens what is already there (map, earlier planes).
+    const uint32_t peak = kShadowPeak * s_shadow_strength / 255u;
+    if (shadow.runs > 0 && peak > 0) {
+      const ShadowRun* runs = reinterpret_cast<const ShadowRun*>(shadow.data);
+      const uint8_t* a = shadow.data + shadow.runs * sizeof(ShadowRun);
+      for (size_t i = 0; i < shadow.runs; ++i) {
+        const ShadowRun& r = runs[i];
+        const uint8_t* ra = a;
+        a += r.len;
+        const int y = cy + r.dy;
+        if (y < 0 || y >= fb_h) {
+          continue;
+        }
+        const int x_first = cx + r.x0;
+        const int x0 = std::max(0, x_first);
+        const int x1 = std::min(fb_w, x_first + r.len);
+        uint16_t* row = fb + static_cast<size_t>(y) * static_cast<size_t>(fb_w);
+        for (int x = x0; x < x1; ++x) {
+          const uint32_t sa = (ra[x - x_first] * peak + 127u) / 255u;
+          row[x] = hardware::aa::blend565(kShadowColor, row[x], sa);
+        }
+      }
+    }
+#endif
     for (const Span& s : view) {
       const int y = cy + s.dy;
       if (y < 0 || y >= fb_h) {
@@ -585,7 +823,19 @@ int maxReachPx(int base_side_px) {
     max_scale = std::max<uint16_t>(max_scale,
                                    pgm_read_word(&data::aircraft_icons::kIcons[i].scale_x100));
   }
-  return sampleRadius(drawSide(base_side_px, max_scale));
+  int reach = sampleRadius(drawSide(base_side_px, max_scale));
+#if FS_ICON_SHADOW
+  reach += shadowExtraReach(base_side_px);
+#endif
+  return reach;
+}
+
+void setShadowStrength(uint8_t strength) {
+#if FS_ICON_SHADOW
+  s_shadow_strength = strength;
+#else
+  (void)strength;
+#endif
 }
 
 bool isHelicopterIcon(uint8_t category) {
