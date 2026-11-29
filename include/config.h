@@ -113,6 +113,10 @@ constexpr bool kFactoryAlertOnApproach = true;  // class alerts fire when headin
 constexpr bool kFactoryAlertOverheadAny = true;
 constexpr bool kFactoryHideAirliners = false;   // radar shows airliners and cargo jets
 constexpr bool kFactoryOverheadSign = true;     // closest-plane banner on the radar
+/** The overhead sign only names a plane that is low and close: one you could step out
+ *  and see. Higher or farther traffic leaves the bottom band empty. */
+constexpr int kOverheadSignMaxAltFt = 5000;
+constexpr float kOverheadSignMaxMiles = 3.0f;
 constexpr bool kFactoryAlertNotable = true;     // 'go look' alarm for notable aircraft
 // Settings page preselects this map style (services::basemap::Style: 0 dark, 1 light,
 // 2 FAA VFR, 3 CARTO Voyager). Voyager is the Google-Maps-like look; it needs a free

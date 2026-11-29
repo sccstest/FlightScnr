@@ -288,7 +288,22 @@ float distanceKm(const services::adsb::Aircraft& ac) {
   return d;
 }
 
-/** Closest aircraft, in-range ones first; sticky to the current pick. */
+/** Low and close enough for the sign (config::kOverheadSign*). The plane already on
+ *  the sign gets 10% slack, so one hovering at the limit doesn't blink on and off. */
+bool lowAndClose(const services::adsb::Aircraft& ac, float dist_km, bool current) {
+  const char c = ac.alt[0];
+  if (c == '\0' || c == 'g' || c == 'G') {
+    return false;  // no altitude, or on the ground
+  }
+  const float slack = current ? 1.1f : 1.0f;
+  const float alt_ft = static_cast<float>(atoi(ac.alt));
+  const float max_km = config::kOverheadSignMaxMiles * 1.609344f;
+  return alt_ft <= static_cast<float>(config::kOverheadSignMaxAltFt) * slack &&
+         dist_km <= max_km * slack;
+}
+
+/** Closest low, close aircraft (see lowAndClose), in-range ones first; sticky to the
+ *  current pick. Null when nothing qualifies: the sign then hides. */
 const services::adsb::Aircraft* pickAircraft(float* out_dist_km) {
   const size_t n = services::adsb::aircraftCount();
   const services::adsb::Aircraft* planes = services::adsb::aircraftList();
@@ -307,12 +322,17 @@ const services::adsb::Aircraft* pickAircraft(float* out_dist_km) {
     }
     const bool in = radarDisplayIsInRange(ac);
     const float d = distanceKm(ac);
+    const bool is_current =
+        s_state.visible && ac.hex[0] != '\0' && strcmp(ac.hex, s_state.hex) == 0;
+    if (!lowAndClose(ac, d, is_current)) {
+      continue;
+    }
     if (best == nullptr || (in && !best_in) || (in == best_in && d < best_d)) {
       best = &ac;
       best_in = in;
       best_d = d;
     }
-    if (s_state.visible && ac.hex[0] != '\0' && strcmp(ac.hex, s_state.hex) == 0) {
+    if (is_current) {
       cur = &ac;
       cur_in = in;
       cur_d = d;
