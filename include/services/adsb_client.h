@@ -48,6 +48,9 @@ struct Aircraft {
   uint8_t db_flags = 0;  /** readsb dbFlags: bit0=military, bit1=interesting, bit2=PIA, bit3=LADD */
   /** Feet per minute from baro_rate (fallback geom_rate); kVertRateUnknown if missing. */
   int16_t vert_rate_fpm = kVertRateUnknown;
+  /** Seconds since this position was received (readsb `seen_pos`); 0 when unknown.
+   *  The radar flies planes on from their fix, so it needs the fix's age. */
+  float seen_pos_s = 0.0f;
 
   bool isMilitary() const { return (db_flags & 0x01) != 0; }
   bool isInteresting() const { return (db_flags & 0x02) != 0; }
