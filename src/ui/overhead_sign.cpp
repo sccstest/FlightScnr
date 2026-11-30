@@ -20,6 +20,7 @@
 #include "services/adsb_client.h"
 #include "services/aircraft_alert.h"
 #include "services/aircraft_type_lookup.h"
+#include "services/ceiling.h"
 #include "services/airline_logo.h"
 #include "services/airport_lookup.h"
 #include "services/map_center.h"
@@ -56,14 +57,15 @@ constexpr float kSwitchMinGainKm = 0.3f;
 
 // --- Content -----------------------------------------------------------------
 
-enum class ItemKind : uint8_t { Text, Dot, Arrow };
+/** Note: text in the dim ink ("in cloud"). */
+enum class ItemKind : uint8_t { Text, Dot, Arrow, Note };
 
 struct Item {
   ItemKind kind;
   char text[48];
 };
 
-constexpr int kMaxItems = 7;
+constexpr int kMaxItems = 9;  // route (3) · alt · in cloud · dist
 
 struct Line {
   Item items[kMaxItems];
@@ -83,6 +85,8 @@ struct SignState {
   char alt[20] = {};
   char dist[16] = {};
   char logo_icao[4] = {};
+  /** Cloud awareness: above the cloud base or beyond the visibility (services/ceiling). */
+  services::ceiling::Hidden hidden = services::ceiling::Hidden::No;
 };
 
 SignState s_state;
@@ -240,12 +244,12 @@ void formatDistance(float km, char* out, size_t out_len) {
   }
 }
 
-void addText(Line* line, const char* text) {
+void addText(Line* line, const char* text, ItemKind kind = ItemKind::Text) {
   if (line->count >= kMaxItems || text == nullptr || text[0] == '\0') {
     return;
   }
   Item& it = line->items[line->count++];
-  it.kind = ItemKind::Text;
+  it.kind = kind;
   copyStr(it.text, sizeof(it.text), text);
 }
 
@@ -264,6 +268,7 @@ int lineWidth(PlaneGfx& gfx, const Line& line) {
     const Item& it = line.items[i];
     switch (it.kind) {
       case ItemKind::Text:
+      case ItemKind::Note:
         w += gfx.textWidth(it.text);
         break;
       case ItemKind::Dot:
@@ -302,17 +307,18 @@ bool lowAndClose(const services::adsb::Aircraft& ac, float dist_km, bool current
          dist_km <= max_km * slack;
 }
 
-/** Closest low, close aircraft (see lowAndClose), in-range ones first; sticky to the
- *  current pick. Null when nothing qualifies: the sign then hides. */
+/** Closest low, close aircraft (see lowAndClose): ones you could see first (not hidden
+ *  in cloud or haze), then in-range ones; sticky to the current pick. Null when nothing
+ *  qualifies: the sign then hides. */
 const services::adsb::Aircraft* pickAircraft(float* out_dist_km) {
   const size_t n = services::adsb::aircraftCount();
   const services::adsb::Aircraft* planes = services::adsb::aircraftList();
 
   const services::adsb::Aircraft* best = nullptr;
-  bool best_in = false;
+  int best_rank = -1;
   float best_d = 0.0f;
   const services::adsb::Aircraft* cur = nullptr;
-  bool cur_in = false;
+  int cur_rank = -1;
   float cur_d = 0.0f;
 
   for (size_t i = 0; i < n; ++i) {
@@ -321,24 +327,26 @@ const services::adsb::Aircraft* pickAircraft(float* out_dist_km) {
       continue;
     }
     const bool in = radarDisplayIsInRange(ac);
+    const bool seen = !services::ceiling::planeHidden(ac);
+    const int rank = (seen ? 2 : 0) + (in ? 1 : 0);
     const float d = distanceKm(ac);
     const bool is_current =
         s_state.visible && ac.hex[0] != '\0' && strcmp(ac.hex, s_state.hex) == 0;
     if (!lowAndClose(ac, d, is_current)) {
       continue;
     }
-    if (best == nullptr || (in && !best_in) || (in == best_in && d < best_d)) {
+    if (best == nullptr || rank > best_rank || (rank == best_rank && d < best_d)) {
       best = &ac;
-      best_in = in;
+      best_rank = rank;
       best_d = d;
     }
     if (is_current) {
       cur = &ac;
-      cur_in = in;
+      cur_rank = rank;
       cur_d = d;
     }
   }
-  if (cur != nullptr && cur != best && cur_in == best_in &&
+  if (cur != nullptr && cur != best && cur_rank == best_rank &&
       (best_d > cur_d * kSwitchRatio || cur_d - best_d < kSwitchMinGainKm)) {
     best = cur;
     best_d = cur_d;
@@ -506,6 +514,11 @@ void drawLine(PlaneGfx& gfx, const Line& line, int x, int top, int h, uint16_t a
         x += gfx.textWidth(it.text);
         first_text = false;
         break;
+      case ItemKind::Note:
+        gfx.setTextColor(dim);
+        gfx.drawString(it.text, static_cast<int16_t>(x), static_cast<int16_t>(mid));
+        x += gfx.textWidth(it.text);
+        break;
       case ItemKind::Dot: {
         const int r = ui::sc(3) / 2 > 1 ? ui::sc(3) / 2 : 1;
         gfx.fillCircle(static_cast<int16_t>(x + kDotGap + r), static_cast<int16_t>(mid),
@@ -564,14 +577,18 @@ bool buildLine1(PlaneGfx& gfx, int max_w, int first, int last, Line* out) {
   return false;
 }
 
-/** Line 2: route · altitude · distance, dropping the least useful part to fit. */
+/** Line 2: route · altitude · in cloud · distance, dropping the least useful part to
+ *  fit ("in cloud" above the cloud base, "out of sight" beyond a low visibility). */
 void buildLine2(PlaneGfx& gfx, int max_w, Line* out) {
   displayFontApply(gfx, displayFontTabular(displayFontScale()));  // live altitude / distance
   const bool has_route = s_state.origin[0] != '\0' && s_state.dest[0] != '\0';
-  // Variants in preference order: bit0 route, bit1 altitude, bit2 distance.
-  const uint8_t variants[] = {0x7, 0x3, 0x5, 0x6, 0x1, 0x2, 0x4};
+  // Variants in preference order: bit0 route, bit1 altitude, bit2 distance, bit3 in cloud.
+  const uint8_t variants[] = {0xF, 0xB, 0xE, 0xA, 0x7, 0x3, 0x5, 0x6, 0x1, 0x2, 0x4};
   for (uint8_t v : variants) {
     if ((v & 0x1) && !has_route) {
+      continue;
+    }
+    if ((v & 0x8) && s_state.hidden == services::ceiling::Hidden::No) {
       continue;
     }
     Line l;
@@ -585,6 +602,14 @@ void buildLine2(PlaneGfx& gfx, int max_w, Line* out) {
         addMark(&l, ItemKind::Dot);
       }
       addText(&l, s_state.alt);
+    }
+    if (v & 0x8) {
+      if (l.count > 0) {
+        addMark(&l, ItemKind::Dot);
+      }
+      addText(&l,
+              s_state.hidden == services::ceiling::Hidden::InCloud ? "in cloud" : "out of sight",
+              ItemKind::Note);
     }
     if (v & 0x4) {
       if (l.count > 0) {
@@ -637,6 +662,7 @@ bool overheadSignUpdate() {
       routeCode(dest, next.dest, sizeof(next.dest));
       formatAltitude(ac->alt, next.alt, sizeof(next.alt));
       formatDistance(d, next.dist, sizeof(next.dist));
+      next.hidden = services::ceiling::planeHiddenReason(*ac);
       if (strnlen(airline_icao, 4) == 3) {
         copyStr(next.logo_icao, sizeof(next.logo_icao), airline_icao);
       } else if (strcasecmp(ac->callsign, ac->hex) != 0 &&

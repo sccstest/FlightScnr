@@ -260,6 +260,97 @@ void injectFakePlanes(const std::string& url, std::vector<uint8_t>* body) {
   body->assign(s.begin(), s.end());
 }
 
+// ---------------------------------------------------------------------------
+// --fake-feed: adsb.fi requests never leave the PC; each is answered with an empty
+// aircraft list plus the --fake-plane aircraft. For screenshots with only made-up
+// traffic, and to stay clear of adsb.fi's rate limit while other simulators run.
+// ---------------------------------------------------------------------------
+bool fakeFeed() {
+  static const bool on = [] {
+    for (int i = 1; i < __argc; ++i) {
+      if (strcmp(__argv[i], "--fake-feed") == 0) {
+        printf("[sim] fake feed: adsb.fi is not contacted, only --fake-plane traffic\n");
+        return true;
+      }
+    }
+    return false;
+  }();
+  return on;
+}
+
+// ---------------------------------------------------------------------------
+// --metar "SPEC": aviationweather.gov METAR requests (cloud awareness) never leave the
+// PC; each is answered with one made-up station at the radar center. SPEC is a few
+// METAR-style groups separated by spaces:
+//   FEW030 SCT045 BKN012 OVC020 VV002   cloud layers (base in hundreds of ft)
+//   CLR / SKC                           no clouds
+//   10SM 3SM 1/2SM P6SM 9999            visibility (10SM, P6SM and 9999 mean "or more")
+//   ELEV:30                             station elevation in metres (default 10)
+//   Q1030                               altimeter setting in hPa (default 1013)
+//   OLD                                 observed 3 h ago (too old: the sky is unknown)
+//   NONE                                no station in range (Open-Meteo fallback)
+// Example: --metar "OVC012 3SM"   --metar "BKN008 OVC015 1/2SM"   --metar "CLR 10SM"
+// ---------------------------------------------------------------------------
+const char* metarSpec() {
+  static const char* spec = []() -> const char* {
+    for (int i = 1; i + 1 < __argc; ++i) {
+      if (strcmp(__argv[i], "--metar") == 0) {
+        printf("[sim] METAR override: \"%s\"\n", __argv[i + 1]);
+        return __argv[i + 1];
+      }
+    }
+    return nullptr;
+  }();
+  return spec;
+}
+
+std::string fakeMetarJson() {
+  const std::string spec = metarSpec();
+  std::string clouds;
+  std::string visib = "\"10+\"";
+  int elev_m = 10;
+  double altim = 1013.0;
+  long long obs = static_cast<long long>(time(nullptr)) - 600;
+  size_t start = 0;
+  while (start < spec.size()) {
+    size_t end = spec.find(' ', start);
+    if (end == std::string::npos) end = spec.size();
+    const std::string t = spec.substr(start, end - start);
+    start = end + 1;
+    if (t.empty()) continue;
+    if (t == "NONE") return "[]";
+    if (t == "OLD") {
+      obs -= 3 * 3600;
+    } else if (t == "CLR" || t == "SKC") {
+      clouds.clear();
+    } else if (t.rfind("ELEV:", 0) == 0) {
+      elev_m = atoi(t.c_str() + 5);
+    } else if (t.size() >= 5 && t[0] == 'Q') {
+      altim = atof(t.c_str() + 1);
+    } else if (t == "9999" || t == "P6SM") {
+      visib = "\"6+\"";
+    } else if (t.size() > 2 && t.compare(t.size() - 2, 2, "SM") == 0) {
+      const std::string v = t.substr(0, t.size() - 2);
+      visib = v == "10" ? "\"10+\"" : (v.find('/') != std::string::npos ? "\"" + v + "\"" : v);
+    } else if (t.rfind("VV", 0) == 0 || t.size() == 6) {
+      const bool vv = t.rfind("VV", 0) == 0;
+      const std::string cover = vv ? "OVX" : t.substr(0, 3);
+      const int base = atoi(t.c_str() + (vv ? 2 : 3)) * 100;
+      char layer[64];
+      snprintf(layer, sizeof(layer), "%s{\"cover\":\"%s\",\"base\":%d}",
+               clouds.empty() ? "" : ",", cover.c_str(), base);
+      clouds += layer;
+    }
+  }
+  char head[256];
+  snprintf(head, sizeof(head),
+           "[{\"icaoId\":\"KSIM\",\"obsTime\":%lld,\"visib\":%s,\"altim\":%.1f,\"elev\":%d,"
+           "\"lat\":%.4f,\"lon\":%.4f,\"name\":\"Simulator\",\"clouds\":[",
+           obs, visib.c_str(), altim, elev_m, services::map_center::latitude(),
+           services::map_center::longitude());
+  return std::string(head) + clouds + "]}]";
+}
+
 }  // namespace
 
 bool simWifiDown() { return netFaults().wifi.active(simNowS()); }
@@ -442,6 +533,21 @@ int HTTPClient::sendRequest(const char* type, const uint8_t* payload, size_t siz
         static_cast<int>(esp_random() % 100U) < netFaults().slow_fail_pct) {
       return HTTPC_ERROR_READ_TIMEOUT;
     }
+  }
+
+  // Made-up answers that never touch the network (see --fake-feed and --metar).
+  const bool metar_override =
+      metarSpec() != nullptr && strstr(url_.c_str(), "aviationweather.gov") != nullptr;
+  if (metar_override || (fakeFeed() && strstr(url_.c_str(), FLIGHTSCNR_ADSB_HOST) != nullptr)) {
+    const std::string json =
+        metar_override ? fakeMetarJson()
+                       : "{\"ac\":[],\"total\":0,\"now\":" +
+                             std::to_string(static_cast<long long>(time(nullptr)) * 1000) + "}";
+    std::vector<uint8_t> body(json.begin(), json.end());
+    injectFakePlanes(url_.c_str(), &body);
+    size_ = static_cast<int>(body.size());
+    client_->simLoad(std::move(body));
+    return 200;
   }
 
   const std::wstring wurl = widen(url_);

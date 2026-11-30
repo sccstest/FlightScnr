@@ -198,6 +198,28 @@ void test_ragged_daily_arrays(void) {
   TEST_ASSERT_EQUAL_INT(-1, wx.days[2].precip_probability);
 }
 
+// Sky fields for cloud awareness (services/ceiling): present, then absent.
+void test_sky_fields(void) {
+  const char* json =
+      "{\"elevation\":305.0,\"current\":{\"temperature_2m\":57.6,"
+      "\"relative_humidity_2m\":94,\"weather_code\":3,\"cloud_cover\":100,"
+      "\"cloud_cover_low\":90,\"visibility\":12700.00,\"dew_point_2m\":55.9}}";
+  WeatherData wx;
+  TEST_ASSERT_TRUE(parseJson(json, &wx));
+  TEST_ASSERT_EQUAL_INT(100, wx.cloud_pct);
+  TEST_ASSERT_EQUAL_INT(90, wx.cloud_low_pct);
+  TEST_ASSERT_FLOAT_WITHIN(0.1f, 12700.0f, wx.visibility_m);
+  TEST_ASSERT_TRUE(wx.dew_point_valid);
+  TEST_ASSERT_FLOAT_WITHIN(0.01f, 55.9f, wx.dew_point);
+  TEST_ASSERT_FLOAT_WITHIN(0.1f, 305.0f, wx.elevation_m);
+
+  WeatherData bare;
+  TEST_ASSERT_TRUE(parseJson("{\"current\":{\"temperature_2m\":20.0}}", &bare));
+  TEST_ASSERT_EQUAL_INT(-1, bare.cloud_low_pct);
+  TEST_ASSERT_FLOAT_WITHIN(0.01f, -1.0f, bare.visibility_m);
+  TEST_ASSERT_FALSE(bare.dew_point_valid);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_full_response);
@@ -206,5 +228,6 @@ int main(int, char**) {
   RUN_TEST(test_empty_response);
   RUN_TEST(test_extra_fields_ignored);
   RUN_TEST(test_ragged_daily_arrays);
+  RUN_TEST(test_sky_fields);
   return UNITY_END();
 }

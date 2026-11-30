@@ -30,6 +30,14 @@ struct WeatherData {
   int64_t sunrise_epoch = 0;    // UTC seconds (0 = unknown)
   int64_t sunset_epoch = 0;     // UTC seconds (0 = unknown)
   DayForecast days[kForecastDays];
+  // Sky now (Open-Meteo only; the cloud-awareness fallback when no METAR station
+  // reports nearby, services/ceiling). -1 = not in the response.
+  int cloud_pct = -1;           ///< total cloud cover, percent
+  int cloud_low_pct = -1;       ///< cloud below ~2 km, percent
+  float visibility_m = -1.0f;   ///< metres
+  bool dew_point_valid = false;
+  float dew_point = 0.0f;       ///< same unit as current_temp
+  float elevation_m = 0.0f;     ///< ground elevation of the model cell
   unsigned long fetched_ms = 0;
 };
 

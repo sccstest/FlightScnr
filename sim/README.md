@@ -163,10 +163,28 @@ same tiles, zoom, projection, rotation and color adjustments. It writes
   is off). Height shadows: below 3,000 ft, 3,000-14,999, 15,000-29,999 and 30,000 up
   each sit differently; a plane at or below 10,000 ft passing within 2 mi of home gets
   the overhead moment, e.g. `--fake-plane 0:A320:TEST1::0:270:4:90:180::::::2500`.
+  ALT also puts it above or below a cloud base (`--metar`). BEARING 0 with MILES 1 and
+  HEADING 90 starts it right over home (the 1 mi offset cancels out); add a TURN to keep
+  it circling there.
   Example: `--fake-plane 0:B738:SWA1234::0:200:12:20:250::4512:-1200:KTPA-KBWI`.
   Example: `--fake-plane 0:P3:NOAA42:N42RF` (a Hurricane Hunter about to pass 1 mi
   from home); `--fake-plane 0:A124:ADB3171:UR-82008:0:0:12:0:300` (a very rare type
   flying away, which alarms on first sight).
+  Example: `--fake-plane 0:R44:N77HX::0:0:1:90:40:::::10:500` (a helicopter circling
+  over home at 500 ft).
+- `--fake-feed` answers every adsb.fi request on the PC with only the `--fake-plane`
+  aircraft (adsb.fi is not contacted): made-up traffic only, and no rate limit when
+  several simulators run.
+- `--metar "SPEC"` answers the cloud-awareness METAR request (aviationweather.gov) on
+  the PC with one made-up station at the radar center. SPEC is METAR-style groups:
+  cloud layers `FEW030 SCT045 BKN012 OVC020 VV002` (base in hundreds of ft), `CLR`,
+  visibility `10SM 3SM 1/2SM 5/4SM P6SM 9999` (10SM, P6SM and 9999 mean "or more"),
+  `ELEV:30` (station elevation, metres), `Q1030` (altimeter, hPa), `OLD` (observed
+  3 h ago: too old, the sky counts as unknown) and `NONE` (no station nearby: the
+  Open-Meteo estimate takes over). Examples: `--metar "OVC012 3SM"` (planes above
+  1,200 ft drawn faded, "Overcast 1,200 ft · 3 mi" at the right edge),
+  `--metar "FEW005 1SM"` (only planes within a mile stay solid), `--metar "CLR 10SM"`
+  (nothing changes). Add `--fail-host open-meteo` to `OLD` or `NONE` to see "unknown".
 
 - `--sky-fake-launch SEC:MIN` adds a fake Falcon 9 launch (Go, SLC-40) at SEC seconds,
   with liftoff MIN minutes later. `9.2` shows the "Look east" banner and plays the

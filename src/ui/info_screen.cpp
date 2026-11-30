@@ -137,7 +137,8 @@ constexpr Row kLookPlaneRows[] = {
     lookRow(LookF::Trails)};
 constexpr Row kLookTagMapRows[] = {
     lookRow(LookF::TagHalos),    lookRow(LookF::ClimbArrows), lookRow(LookF::RouteOnTags),
-    lookRow(LookF::MapTone),     lookRow(LookF::DayNightMap), lookRow(LookF::Landmarks)};
+    lookRow(LookF::MapTone),     lookRow(LookF::DayNightMap), lookRow(LookF::CloudAware),
+    lookRow(LookF::Landmarks)};
 constexpr Row kLookScreenRows[] = {lookRow(LookF::ScreenTransitions), lookRow(LookF::TapRipple),
                                    lookRow(LookF::IdleGlow), lookRow(LookF::RimVignette)};
 static_assert(sizeof(kLookPlaneRows) + sizeof(kLookTagMapRows) + sizeof(kLookScreenRows) ==

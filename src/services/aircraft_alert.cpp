@@ -21,6 +21,7 @@
 #include "ui/radar_display.h"
 #include "ui/radar_scale.h"
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+#include "services/ceiling.h"
 #include "services/notable_aircraft.h"
 #endif
 
@@ -381,6 +382,14 @@ bool classAlert(const services::adsb::Aircraft& ac) {
   if (!s_heli_enabled && !s_private_enabled) {
     return false;
   }
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // Cloud awareness: a helicopter or small plane you could not see is no reason to
+  // look up (no ring, chime or blink); military, watch-list and emergency alerts and
+  // the notable alarm are about which aircraft it is, and still fire.
+  if (services::ceiling::planeHidden(ac)) {
+    return false;
+  }
+#endif
   const TrafficClass c = trafficClass(ac);
   return (s_heli_enabled && c == TrafficClass::Helicopter) ||
          (s_private_enabled && c == TrafficClass::Private);
@@ -410,6 +419,13 @@ bool overheadAnyMatch(const services::adsb::Aircraft& ac) {
   if (ground || ft < 0 || ft > kOverheadMaxAltFt) {
     return false;
   }
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // Cloud awareness: no "go look" for a plane you could not see (above the cloud base
+  // or beyond the visibility).
+  if (services::ceiling::planeHidden(ac)) {
+    return false;
+  }
+#endif
   return approachingOverhead(ac);
 }
 

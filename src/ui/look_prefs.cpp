@@ -33,6 +33,7 @@ constexpr Info kInfo[kCount] = {
     {"Trails", "trails"},
     {"Day / night map", "day_night_map"},
     {"Airport labels", "landmarks"},
+    {"Cloud awareness", "cloud_aware"},
 };
 
 // Every switch defaults on: the 4C gift ships with the full look.
