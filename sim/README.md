@@ -7,7 +7,7 @@ the UI and data features without the board.
 ## What's real and what's faked
 
 **Real** (the same source files as the device build):
-- `main.cpp`, every screen in `src/ui/`, and the data services: adsb.fi, Open-Meteo / Tomorrow.io weather, the timezone lookup, adsbdb routes, Planespotters photos, airline logos, the route cache and settings
+- `main.cpp`, every screen in `src/ui/`, and the data services: adsb.fi, Open-Meteo / Tomorrow.io weather, the timezone lookup, adsbdb routes, aircraft photos (Planespotters, airport-data.com, Wikipedia type photos), airline logos, the route cache and settings
 - the P4 screen driver (`src/hardware/p4_dsi_panel.cpp`) and the GT9271 touch driver (`src/hardware/input_p4.cpp`)
 
 **Faked underneath** (`sim/shim/` headers, `sim/src/` code):

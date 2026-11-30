@@ -681,31 +681,47 @@ bool orderEntryInBounds(size_t order_idx) {
 
 void resyncOrderPreservingSelection() {
   char keep_callsign[sizeof(services::adsb::Aircraft::callsign)] = {};
+  char keep_hex[sizeof(services::adsb::Aircraft::hex)] = {};
   if (orderEntryInBounds(s_sel)) {
     const services::adsb::Aircraft& ac = s_planes[s_order[s_sel]];
     if (ac.callsign[0] != '\0') {
       strncpy(keep_callsign, ac.callsign, sizeof(keep_callsign) - 1);
       keep_callsign[sizeof(keep_callsign) - 1] = '\0';
+      memcpy(keep_hex, ac.hex, sizeof(keep_hex));
+      keep_hex[sizeof(keep_hex) - 1] = '\0';
     }
   }
 
   rebuildOrderByDistance();
 
   if (keep_callsign[0] != '\0') {
+    // Two planes can share a callsign (a flight school's "ASI98" on two airframes).
+    // Keep the same airframe (hex), or stepping from one to the other snaps back to
+    // the first and the next/previous gestures get stuck on that pair.
+    size_t found = s_order_count;
     for (size_t i = 0; i < s_order_count; ++i) {
       if (!orderEntryInBounds(i)) {
         continue;
       }
       const services::adsb::Aircraft& ac = s_planes[s_order[i]];
-      if (strcmp(ac.callsign, keep_callsign) == 0) {
-        s_sel = i;
-        if (config::kSerialTraceDebug) {
-          Serial.printf("[detail] resync kept %s sel=%u/%u\n", keep_callsign,
-                        static_cast<unsigned>(s_sel + 1),
-                        static_cast<unsigned>(s_order_count));
-        }
-        return;
+      if (strcmp(ac.callsign, keep_callsign) != 0) {
+        continue;
       }
+      if (found == s_order_count) {
+        found = i;  // same callsign: the fallback if the airframe is gone
+      }
+      if (strcmp(ac.hex, keep_hex) == 0) {
+        found = i;
+        break;
+      }
+    }
+    if (found < s_order_count) {
+      s_sel = found;
+      if (config::kSerialTraceDebug) {
+        Serial.printf("[detail] resync kept %s sel=%u/%u\n", keep_callsign,
+                      static_cast<unsigned>(s_sel + 1), static_cast<unsigned>(s_order_count));
+      }
+      return;
     }
     if (config::kSerialTraceDebug) {
       Serial.printf("[detail] resync lost %s (off list)\n", keep_callsign);
@@ -1766,7 +1782,7 @@ void flightDetailDraw() {
   if (layout.photo_h > 0) {
     services::photo::draw(detailGfx(), ac.callsign, kCenterX, layout.y_photo);
     if (layout.photo_credit_h > 0) {
-      char credit[48];
+      char credit[72];
       snprintf(credit, sizeof(credit), "(c) %s", services::photo::photographer(ac.callsign));
       int credit_y = layout.y_photo_credit;
       drawCenterLine(credit, &credit_y, fontSmall(), detailHint(), bg);
