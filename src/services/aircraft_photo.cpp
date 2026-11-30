@@ -19,7 +19,9 @@
 #include <cstring>
 
 #include "config.h"
+#include "data/type_photos.h"
 #include "services/aircraft_type_lookup.h"
+#include "services/photo_type_match.h"
 #include "hardware/plane_gfx.h"
 #include "services/adsb_client.h"
 #include "services/https_heap.h"
@@ -31,9 +33,13 @@ namespace services::photo {
 namespace {
 
 constexpr size_t kMaxThumbUrl = 196;
-constexpr size_t kMaxPhotographer = 40;
+// "Name / Airport-Data.com" needs room for the site after the photographer.
+constexpr size_t kMaxPhotographer = 56;
 constexpr size_t kMaxJpegBytes = 96 * 1024;
-constexpr size_t kMaxProxyUrl = 280;
+// Wikimedia thumbnail URLs repeat the file name; escaping adds a little more.
+constexpr size_t kMaxSourceUrl = 360;
+constexpr size_t kMaxProxyUrl = 480;
+constexpr char kTypePhotoCredit[] = "Type photo - Wikipedia";
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
 // 720 px panel: Planespotters' "thumbnail_large" is ~420 px wide, so this is real
 // detail (the proxy resizes, it doesn't invent pixels). 360 wide keeps the photo's
@@ -47,6 +53,9 @@ constexpr int kMaxPhotoH = 180;
 constexpr size_t kMetaCacheSize = 24;
 constexpr unsigned long kMetaCacheTtlMs = 24UL * 60UL * 60UL * 1000UL;
 constexpr unsigned long kMetaNegativeTtlMs = 10UL * 60UL * 1000UL;
+/** Planespotters had nothing but airport-data could not be asked (network, rate
+ *  limit, low heap): ask both again soon instead of trusting the miss for 10 min. */
+constexpr unsigned long kMetaPartialTtlMs = 60UL * 1000UL;
 constexpr unsigned long kFetchRetryCooldownMs = 15000UL;
 /** Heap/TLS busy — retry soon; do not apply the hard 15s cooldown. */
 constexpr unsigned long kFetchSoftRetryMs = 600UL;
@@ -57,11 +66,26 @@ constexpr unsigned long kFetchHeapRetryMs = 1800UL;
  *  stayed open, and the page never settled ("took too long" text after 30 s). */
 constexpr uint8_t kNetFailGiveUp = 3;
 
+/** Where the exact-airframe photo came from (MetaEntry::source). */
+enum class Source : uint8_t { None, Planespotters, AirportData };
+
+/**
+ * Per-airframe (hex) result of the exact-photo lookups, cached so stepping back to a
+ * plane costs no API call. Photo order: Planespotters by hex, then airport-data.com
+ * by hex, then a Wikipedia photo of the aircraft TYPE from the flash table
+ * (data/type_photos.h; no API call). An image that fails to load or decode moves
+ * the plane to the next one.
+ */
 struct MetaEntry {
   char hex[7] = {};
   bool resolved = false;
-  bool has_photo = false;
-  bool wiki_tried = false;
+  bool has_photo = false;  // exact-airframe photo known (thumb_url)
+  bool partial = false;    // airport-data not asked yet (transient failure): short TTL
+  Source source = Source::None;
+  /** 0 = primary image; 1 = airport-data's own small thumbnail (its large image
+   *  failed); 2 = no usable exact image, use the type photo. */
+  uint8_t exact_stage = 0;
+  bool type_broken = false;  // the type photo failed to load or decode too
   char photographer[kMaxPhotographer] = {};
   char thumb_url[kMaxThumbUrl] = {};
   unsigned long resolved_ms = 0;
@@ -130,6 +154,7 @@ struct JpegDrawCtx {
   uint16_t* pixels;
   int w;
   int h;
+  int crop_top;  // decoded rows above the frame (a too-tall photo is center-cropped)
 };
 
 /** Large photo/JPEG buffers must stay in PSRAM — never carve internal heap. */
@@ -196,8 +221,9 @@ MetaEntry* findMeta(const char* hex) {
     if (!s_meta[i].resolved || strcmp(s_meta[i].hex, hex) != 0) {
       continue;
     }
-    const unsigned long ttl =
-        s_meta[i].has_photo ? kMetaCacheTtlMs : kMetaNegativeTtlMs;
+    const unsigned long ttl = s_meta[i].has_photo ? kMetaCacheTtlMs
+                              : s_meta[i].partial ? kMetaPartialTtlMs
+                                                  : kMetaNegativeTtlMs;
     if (now - s_meta[i].resolved_ms > ttl) {
       s_meta[i] = {};
       continue;
@@ -219,20 +245,64 @@ MetaEntry* allocMeta(const char* hex) {
   return &slot;
 }
 
-void cacheNegativeMeta(const char* hex) {
-  if (hex == nullptr || hex[0] == '\0') {
-    return;
+/** Flash table lookup: the type photo's Wikimedia path ("+commons/a/ae/X.jpg"), or
+ *  nullptr when the type has no checked photo (tools/type_photos_to_header.py). */
+const char* typePhotoPath(const char* icao_type) {
+  if (icao_type == nullptr || icao_type[0] == '\0') {
+    return nullptr;
   }
-  MetaEntry* slot = allocMeta(hex);
-  if (slot == nullptr) {
-    return;
+  size_t lo = 0;
+  size_t hi = data::type_photos::kCount;
+  while (lo < hi) {
+    const size_t mid = (lo + hi) / 2;
+    const int c = strncmp(data::type_photos::kTypes[mid].code, icao_type, 4);
+    if (c == 0) {
+      return data::type_photos::kPaths + data::type_photos::kTypes[mid].path_offset;
+    }
+    if (c < 0) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
   }
-  slot->resolved = true;
-  slot->has_photo = false;
-  slot->photographer[0] = '\0';
-  slot->thumb_url[0] = '\0';
-  slot->resolved_ms = millis();
-  strncpy(slot->hex, hex, sizeof(slot->hex) - 1);
+  return nullptr;
+}
+
+/** Full image URL for a type photo path (mirror of device_url() in the tool). */
+bool typePhotoUrl(const char* icao_type, char* out, size_t out_len) {
+  const char* path = typePhotoPath(icao_type);
+  if (path == nullptr || path[0] == '\0' || path[1] == '\0') {
+    return false;
+  }
+  const char* p = path + 1;
+  int n = 0;
+  if (path[0] == '=') {
+    n = snprintf(out, out_len, "https://upload.wikimedia.org/wikipedia/%s", p);
+  } else {
+    // "commons/a/ae/X.jpg" -> ".../commons/thumb/a/ae/X.jpg/500px-X.jpg"
+    const char* slash = strchr(p, '/');
+    const char* file = strrchr(p, '/');
+    if (slash == nullptr || file == nullptr) {
+      return false;
+    }
+    n = snprintf(out, out_len, "https://upload.wikimedia.org/wikipedia/%.*s/thumb/%s/%dpx-%s",
+                 static_cast<int>(slash - p), p, slash + 1, data::type_photos::kThumbWidth,
+                 file + 1);
+  }
+  return n > 0 && static_cast<size_t>(n) < out_len;
+}
+
+bool exactUsable(const MetaEntry* m) {
+  return m != nullptr && m->has_photo && m->thumb_url[0] != '\0' && m->exact_stage < 2;
+}
+
+/** The exact lookups are done for this airframe and nothing is left to show:
+ *  no usable exact photo, and no (working) type photo for its type. */
+bool knownNothingToShow(const MetaEntry* m, const char* icao_type) {
+  if (m == nullptr || !m->resolved || exactUsable(m)) {
+    return false;
+  }
+  return m->type_broken || typePhotoPath(icao_type) == nullptr;
 }
 
 struct PsramPayload {
@@ -359,7 +429,7 @@ int jpegDrawCallback(JPEGDRAW* draw) {
   }
 
   for (int row = 0; row < draw->iHeight; ++row) {
-    const int dy = draw->y + row;
+    const int dy = draw->y + row - ctx->crop_top;
     if (dy < 0 || dy >= ctx->h) {
       continue;
     }
@@ -384,14 +454,33 @@ bool decodeJpegToFrame(uint8_t* jpeg, size_t jpeg_len, const char* callsign,
   }
   s_jpeg.setPixelType(RGB565_LITTLE_ENDIAN);
 
-  const int w = s_jpeg.getWidth();
-  const int h = s_jpeg.getHeight();
+  // Proxied photos arrive sized to fit. Wikimedia's 330 px type photos come direct:
+  // halve them where the box is narrower (S3 boards), and center-crop a tall one.
+  if (s_jpeg.getJPEGType() == JPEG_MODE_PROGRESSIVE) {
+    // Only the DC scan would decode (a blurred speck): treat as unusable.
+    Serial.println("[photo] jpeg is progressive");
+    s_jpeg.close();
+    return false;
+  }
+  int w = s_jpeg.getWidth();
+  int h = s_jpeg.getHeight();
+  int options = 0;
+  if (w > kMaxPhotoW && w / 2 <= kMaxPhotoW) {
+    options = JPEG_SCALE_HALF;
+    w /= 2;
+    h /= 2;
+  }
+  int crop_top = 0;
+  if (h > kMaxPhotoH && h <= kMaxPhotoH * 3 / 2) {
+    crop_top = (h - kMaxPhotoH) / 2;
+    h = kMaxPhotoH;
+  }
   if (w <= 0 || h <= 0 || w > kMaxPhotoW || h > kMaxPhotoH) {
     Serial.printf("[photo] jpeg size rejected %dx%d\n", w, h);
     s_jpeg.close();
     return false;
   }
-  Serial.printf("[photo] jpeg decode %dx%d\n", w, h);
+  Serial.printf("[photo] jpeg decode %dx%d%s\n", w, h, options != 0 ? " (1/2)" : "");
 
   const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
   s_jpeg_ctx.pixels = static_cast<uint16_t*>(psramAllocOnly(pixels * sizeof(uint16_t)));
@@ -402,9 +491,10 @@ bool decodeJpegToFrame(uint8_t* jpeg, size_t jpeg_len, const char* callsign,
   }
   s_jpeg_ctx.w = w;
   s_jpeg_ctx.h = h;
+  s_jpeg_ctx.crop_top = crop_top;
   memset(s_jpeg_ctx.pixels, 0, pixels * sizeof(uint16_t));
 
-  const int ok = s_jpeg.decode(0, 0, 0);
+  const int ok = s_jpeg.decode(0, 0, options);
   s_jpeg.close();
   uint16_t* frame = s_jpeg_ctx.pixels;
   s_jpeg_ctx = {};
@@ -433,85 +523,129 @@ bool decodeJpegToFrame(uint8_t* jpeg, size_t jpeg_len, const char* callsign,
   return true;
 }
 
-bool fetchJsonMeta(const char* hex, MetaEntry* out) {
-  if (hex == nullptr || hex[0] == '\0' || out == nullptr) {
-    return false;
-  }
+/** Outcome of one HTTPS request made for the current selection. */
+enum class Fetch : uint8_t {
+  Found,      // the answer: a photo (meta) or the image bytes
+  Miss,       // the service answered and has nothing for this airframe / URL
+  NetFail,    // no answer (transport error, timeout, 429, 5xx): worth retrying
+  Cancelled,  // the selection changed mid-request
+};
 
-  char url[96];
-  snprintf(url, sizeof(url), "https://api.planespotters.net/pub/photos/hex/%s", hex);
+bool jobCancelled() { return !selectionMatches(s_job_callsign, s_job_generation); }
 
+/** One TLS connection for the small API requests. With `reuse`, a second GET to the
+ *  same host rides the same connection (airport-data's photo + model look-ups), so it
+ *  costs no second handshake. */
+struct ApiSession {
   services::https::SecureClient client;
-  client.setInsecure();
-  client.setTimeout(config::kAircraftPhotoTimeoutMs / 1000U);
-
   HTTPClient http;
-  http.setReuse(false);
-  http.setTimeout(config::kAircraftPhotoTimeoutMs);
-  http.setUserAgent(config::kPlanespottersUserAgent);
-  if (!http.begin(client, url)) {
-    return false;
-  }
 
-  if (!selectionMatches(s_job_callsign, s_job_generation)) {
+  explicit ApiSession(bool reuse) {
+    client.setInsecure();
+    client.setTimeout(config::kAircraftPhotoTimeoutMs / 1000U);
+    http.setReuse(reuse);
+    http.setTimeout(config::kAircraftPhotoTimeoutMs);
+    http.setUserAgent(config::kPlanespottersUserAgent);
+  }
+  ~ApiSession() {
     http.end();
-    return false;
+    client.stop();
   }
+  ApiSession(const ApiSession&) = delete;
+  ApiSession& operator=(const ApiSession&) = delete;
+};
 
+/**
+ * GET a small JSON document for the current job. Returns Found with the body for
+ * HTTP 200, Miss for `miss_code` (airport-data answers "not found" with a 404),
+ * else NetFail / Cancelled.
+ */
+Fetch getSmallJson(ApiSession& s, const char* url, const char* tag, int miss_code,
+                   String* body) {
+  HTTPClient& http = s.http;
+  if (!http.begin(s.client, url)) {
+    return Fetch::NetFail;
+  }
+  if (jobCancelled()) {
+    http.end();
+    return Fetch::Cancelled;
+  }
   const int code = http.GET();
-  if (!selectionMatches(s_job_callsign, s_job_generation)) {
+  if (jobCancelled()) {
     http.end();
-    return false;
+    return Fetch::Cancelled;
+  }
+  if (code == miss_code && miss_code != 0) {
+    http.getString();  // read the small error body so a reused connection stays in step
+    http.end();
+    return Fetch::Miss;
   }
   if (code != HTTP_CODE_OK) {
-    Serial.printf("[photo] meta HTTP %d for %s\n", code, hex);
+    Serial.printf("[photo] %s HTTP %d for %s\n", tag, code, s_job_hex);
     http.end();
-    return false;
+    return Fetch::NetFail;
   }
-
   // Planespotters serves Transfer-Encoding: chunked. Raw stream reads leave hex
   // chunk sizes in the body (ArduinoJson -> InvalidInput). getString() de-chunks.
   constexpr int kMaxMetaPayloadBytes = 16384;
   const int content_len = http.getSize();
   if (content_len > kMaxMetaPayloadBytes) {
-    Serial.printf("[photo] meta too large for %s (Content-Length %d)\n", hex, content_len);
+    Serial.printf("[photo] %s too large for %s (Content-Length %d)\n", tag, s_job_hex,
+                  content_len);
     http.end();
-    return false;
+    return Fetch::NetFail;
   }
-  const String payload = http.getString();
+  *body = http.getString();
   http.end();
+  if (jobCancelled()) {
+    return Fetch::Cancelled;
+  }
+  if (body->isEmpty() || static_cast<int>(body->length()) > kMaxMetaPayloadBytes) {
+    Serial.printf("[photo] %s bad body for %s (%u bytes)\n", tag, s_job_hex,
+                  static_cast<unsigned>(body->length()));
+    return Fetch::NetFail;
+  }
+  return Fetch::Found;
+}
 
-  if (!selectionMatches(s_job_callsign, s_job_generation)) {
-    return false;
-  }
-  if (payload.isEmpty()) {
-    Serial.println("[photo] meta empty body");
-    return false;
-  }
-  if (static_cast<int>(payload.length()) > kMaxMetaPayloadBytes) {
-    Serial.printf("[photo] meta too large for %s (%u bytes)\n", hex,
-                  static_cast<unsigned>(payload.length()));
-    return false;
-  }
+void copyField(char* dst, size_t dst_len, const char* src) {
+  snprintf(dst, dst_len, "%s", src != nullptr ? src : "");  // always terminated
+}
 
+/** The type table's description of the job's ADS-B type ("" if unknown). */
+const char* jobTypeDescription() {
+  static char s_desc[64];  // worker task only
+  s_desc[0] = '\0';
+  if (s_job_type[0] != '\0' &&
+      !services::aircraft_type::lookupDescription(s_job_type, s_desc, sizeof(s_desc))) {
+    s_desc[0] = '\0';
+  }
+  return s_desc;
+}
+
+/** Planespotters by hex: Found (photo in `out`), Miss (no photo), NetFail, Cancelled. */
+Fetch fetchPlanespotters(const char* hex, MetaEntry* out) {
+  char url[96];
+  snprintf(url, sizeof(url), "https://api.planespotters.net/pub/photos/hex/%s", hex);
+  String payload;
+  Fetch got;
+  {
+    ApiSession session(false);
+    got = getSmallJson(session, url, "planespotters", 0, &payload);
+  }
+  if (got != Fetch::Found) {
+    return got;
+  }
   JsonDocument doc;
   const DeserializationError err = deserializeJson(doc, payload);
   if (err) {
-    Serial.printf("[photo] meta JSON %s len=%u head=%.16s\n", err.c_str(),
+    Serial.printf("[photo] planespotters JSON %s len=%u head=%.16s\n", err.c_str(),
                   static_cast<unsigned>(payload.length()), payload.c_str());
-    return false;
+    return Fetch::NetFail;
   }
-
-  out->resolved = true;
-  out->resolved_ms = millis();
-  out->has_photo = false;
-  out->photographer[0] = '\0';
-  out->thumb_url[0] = '\0';
-  strncpy(out->hex, hex, sizeof(out->hex) - 1);
-
   JsonArray photos = doc["photos"].as<JsonArray>();
   if (photos.isNull() || photos.size() == 0) {
-    return true;
+    return Fetch::Miss;
   }
   JsonObject photo = photos[0].as<JsonObject>();
   // Prefer the larger thumb (capsule-radar does the same); weserv resizes on fetch.
@@ -519,46 +653,161 @@ bool fetchJsonMeta(const char* hex, MetaEntry* out) {
   if (src[0] == '\0') {
     src = photo["thumbnail"]["src"] | "";
   }
-  const char* photographer = photo["photographer"] | "";
-  if (src[0] == '\0') {
-    return true;
+  if (src[0] == '\0' || strlen(src) >= sizeof(out->thumb_url)) {
+    return Fetch::Miss;
+  }
+  // A reused registration can bring back the earlier aircraft's photo (a 747 for a
+  // Piper): the link names what the photo shows. Skip it if that's another type.
+  char caption[96];
+  planespottersCaption(photo["link"] | "", caption, sizeof(caption));
+  const char* desc = jobTypeDescription();
+  if (!captionMatchesType(caption, desc)) {
+    Serial.printf("[photo] %s planespotters photo is another type (%s; want %s): skipped\n",
+                  hex, caption, desc);
+    return Fetch::Miss;
   }
   out->has_photo = true;
-  strncpy(out->thumb_url, src, sizeof(out->thumb_url) - 1);
-  strncpy(out->photographer, photographer, sizeof(out->photographer) - 1);
+  out->source = Source::Planespotters;
+  copyField(out->thumb_url, sizeof(out->thumb_url), src);
+  copyField(out->photographer, sizeof(out->photographer), photo["photographer"] | "");
+  return Fetch::Found;
+}
+
+/**
+ * airport-data.com by hex (free, no key, ~60 requests/min). It answers 404 when it has
+ * no photo. Its API gives a 150x110 thumbnail; the photo page's full image is
+ * image.airport-data.com/aircraft/<same file name>, which the proxy shrinks to fit.
+ * Its record can also be of an earlier aircraft with the same registration, so on a
+ * hit the model is checked too (ac_info, same connection). Credit as the site does:
+ * "(c) Photographer / Airport-Data.com".
+ */
+Fetch fetchAirportData(const char* hex, MetaEntry* out) {
+  char url[96];
+  // Bare host: www.airport-data.com answers 301 and HTTPClient does not follow it.
+  snprintf(url, sizeof(url), "https://airport-data.com/api/ac_thumb.json?m=%s&n=1", hex);
+  ApiSession session(true);
+  String payload;
+  const Fetch got = getSmallJson(session, url, "airport-data", 404, &payload);
+  if (got != Fetch::Found) {
+    return got;
+  }
+  JsonDocument doc;
+  if (deserializeJson(doc, payload)) {
+    Serial.printf("[photo] airport-data JSON error for %s\n", hex);
+    return Fetch::NetFail;
+  }
+  if ((doc["status"] | 0) != 200) {
+    return Fetch::Miss;
+  }
+  JsonObject photo = doc["data"][0].as<JsonObject>();
+  const char* thumb = photo["image"] | "";
+  if (photo.isNull() || thumb[0] == '\0' || strlen(thumb) >= sizeof(out->thumb_url)) {
+    return Fetch::Miss;
+  }
+  char who[40];
+  copyField(who, sizeof(who), photo["photographer"] | "");
+  char thumb_copy[kMaxThumbUrl];
+  copyField(thumb_copy, sizeof(thumb_copy), thumb);
+
+  const char* desc = jobTypeDescription();
+  if (desc[0] != '\0') {
+    snprintf(url, sizeof(url), "https://airport-data.com/api/ac_info.json?m=%s", hex);
+    String info;
+    const Fetch got_info = getSmallJson(session, url, "airport-data info", 404, &info);
+    if (got_info == Fetch::Cancelled) {
+      return Fetch::Cancelled;
+    }
+    JsonDocument info_doc;
+    // No model answer: keep the photo (it is usually right; this only catches reuse).
+    if (got_info == Fetch::Found && !deserializeJson(info_doc, info)) {
+      const char* model = info_doc["model"] | "";
+      // "1969 Boeing 747-121": the year is not part of the model.
+      while (isdigit(static_cast<unsigned char>(*model)) || *model == ' ') {
+        ++model;
+      }
+      if (!captionMatchesType(model, desc)) {
+        Serial.printf("[photo] %s airport-data photo is another type (%s; want %s): skipped\n",
+                      hex, model, desc);
+        return Fetch::Miss;
+      }
+    }
+  }
+  out->has_photo = true;
+  out->source = Source::AirportData;
+  copyField(out->thumb_url, sizeof(out->thumb_url), thumb_copy);
+  if (who[0] != '\0') {
+    snprintf(out->photographer, sizeof(out->photographer), "%.36s / Airport-Data.com", who);
+  } else {
+    copyField(out->photographer, sizeof(out->photographer), "Airport-Data.com");
+  }
+  return Fetch::Found;
+}
+
+/** The image URL to load for an exact-airframe photo at its current stage. */
+bool exactImageUrl(const MetaEntry* m, char* out, size_t out_len) {
+  if (!exactUsable(m)) {
+    return false;
+  }
+  if (m->source == Source::AirportData && m->exact_stage == 0) {
+    // ".../images/aircraft/thumbnails/001/889/001889444.jpg" -> the full-size file.
+    const char* file = strrchr(m->thumb_url, '/');
+    if (file != nullptr && file[1] != '\0') {
+      const int n = snprintf(out, out_len, "https://image.airport-data.com/aircraft/%s", file + 1);
+      return n > 0 && static_cast<size_t>(n) < out_len;
+    }
+  }
+  copyField(out, out_len, m->thumb_url);
   return true;
 }
 
-// Planespotters CDN serves progressive JPEGs. JPEGDEC (like TJpgDec) only decodes
-// the DC scan for those — a tiny speck. Route through images.weserv.nl to re-encode
-// as baseline JPEG sized to our canvas (same approach as capsule-radar).
+// JPEGDEC (like TJpgDec) only decodes the DC scan of a progressive JPEG — a tiny
+// speck — and every Planespotters thumbnail is progressive. Route every photo through
+// images.weserv.nl, which re-encodes it as a baseline JPEG sized to our canvas (same
+// approach as capsule-radar). The source URL keeps its https:// (image.airport-data.com
+// refuses plain http) and is escaped so its own %XX, & and + survive the query string.
 bool buildBaselineProxyUrl(const char* src_url, char* out, size_t out_len) {
   if (src_url == nullptr || src_url[0] == '\0' || out == nullptr || out_len == 0) {
     return false;
   }
-  const char* bare = src_url;
-  if (strncmp(bare, "https://", 8) == 0) {
-    bare += 8;
-  } else if (strncmp(bare, "http://", 7) == 0) {
-    bare += 7;
-  }
-  const int n = snprintf(out, out_len,
-                         "https://images.weserv.nl/?url=%s&w=%d&h=%d&fit=inside&output=jpg",
-                         bare, kMaxPhotoW, kMaxPhotoH);
-  return n > 0 && static_cast<size_t>(n) < out_len;
-}
-
-bool fetchJpeg(const char* url, PsramPayload* out) {
-  if (url == nullptr || url[0] == '\0' || out == nullptr) {
+  int n = snprintf(out, out_len, "https://images.weserv.nl/?url=");
+  if (n <= 0 || static_cast<size_t>(n) >= out_len) {
     return false;
   }
+  size_t pos = static_cast<size_t>(n);
+  for (const char* p = src_url; *p != '\0'; ++p) {
+    const unsigned char c = static_cast<unsigned char>(*p);
+    const bool escape = c == '%' || c == '&' || c == '+' || c == '#' || c == ' ' || c == '?' ||
+                        c == '=' || c >= 0x80;
+    if (pos + (escape ? 3 : 1) >= out_len) {
+      return false;
+    }
+    if (escape) {
+      snprintf(out + pos, out_len - pos, "%%%02X", c);
+      pos += 3;
+    } else {
+      out[pos++] = static_cast<char>(c);
+    }
+  }
+  n = snprintf(out + pos, out_len - pos, "&w=%d&h=%d&fit=inside&output=jpg", kMaxPhotoW,
+               kMaxPhotoH);
+  return n > 0 && static_cast<size_t>(n) < out_len - pos;
+}
 
+/**
+ * Download the JPEG, through the proxy unless `direct`. Miss = a 4xx answer (the image
+ * is gone or the source refused it), so this image will not load: try the next one.
+ *
+ * Type photos go direct: Wikimedia rate-limits images.weserv.nl (shared by many
+ * users) with HTTP 429, while its 330 px thumbnails are already baseline JPEGs that
+ * fit the photo box, and a single device asking for one now and then is fine.
+ */
+Fetch fetchJpeg(const char* url, PsramPayload* out, bool direct) {
   char proxied[kMaxProxyUrl];
-  const char* fetch_url = url;
-  if (buildBaselineProxyUrl(url, proxied, sizeof(proxied))) {
-    fetch_url = proxied;
-  } else {
-    Serial.println("[photo] proxy url build failed; trying direct");
+  if (direct) {
+    copyField(proxied, sizeof(proxied), url);
+  } else if (!buildBaselineProxyUrl(url, proxied, sizeof(proxied))) {
+    Serial.printf("[photo] proxy url too long: %.60s\n", url);
+    return Fetch::Miss;
   }
 
   services::https::SecureClient client;
@@ -569,28 +818,43 @@ bool fetchJpeg(const char* url, PsramPayload* out) {
   http.setReuse(false);
   http.setTimeout(config::kAircraftPhotoTimeoutMs);
   http.setUserAgent(config::kPlanespottersUserAgent);
-  if (!http.begin(client, fetch_url)) {
-    return false;
+  if (!http.begin(client, proxied)) {
+    return Fetch::NetFail;
   }
-  if (!selectionMatches(s_job_callsign, s_job_generation)) {
+  if (jobCancelled()) {
     http.end();
-    return false;
+    return Fetch::Cancelled;
   }
 
   const int code = http.GET();
-  if (!selectionMatches(s_job_callsign, s_job_generation)) {
+  if (jobCancelled()) {
     http.end();
-    return false;
+    return Fetch::Cancelled;
   }
   if (code != HTTP_CODE_OK) {
-    Serial.printf("[photo] jpeg HTTP %d\n", code);
+    bool gone = code >= 400 && code < 500 && code != 429;
+    if (code == 404 && http.getSize() < 1024) {  // -1 = chunked (weserv's errors are)
+      // The proxy reports the source's own failure in a small JSON body, e.g.
+      // "The requested URL returned error: 429" (Wikimedia rate limit): that one
+      // is worth retrying, unlike a real 404 / 403 from the source.
+      const String why = http.getString();
+      if (why.indexOf("error: 429") >= 0 || why.indexOf("error: 5") >= 0 ||
+          why.indexOf("imeout") >= 0) {
+        gone = false;
+      }
+    }
+    Serial.printf("[photo] jpeg HTTP %d for %s%s\n", code, s_job_hex,
+                  gone ? "" : " (transient)");
     http.end();
-    return false;
+    return gone ? Fetch::Miss : Fetch::NetFail;
   }
 
   const bool ok = readHttpPayload(http, out, config::kAircraftPhotoTimeoutMs);
   http.end();
-  return ok && selectionMatches(s_job_callsign, s_job_generation);
+  if (jobCancelled()) {
+    return Fetch::Cancelled;
+  }
+  return ok ? Fetch::Found : Fetch::NetFail;
 }
 
 enum class JobEnd : uint8_t { Ok, SoftFail, HardFail, HeapFail };
@@ -652,153 +916,87 @@ void finishNetFail() {
   finishJob(JobEnd::SoftFail);
 }
 
-/** Lowercase, letters/digits only ("A-320neo" -> "a320neo") for loose title matching. */
-void normalizeToken(const char* in, char* out, size_t out_len) {
-  size_t n = 0;
-  for (const char* p = in; *p != '\0' && n + 1 < out_len; ++p) {
-    const unsigned char c = static_cast<unsigned char>(*p);
-    if (isalnum(c)) {
-      out[n++] = static_cast<char>(tolower(c));
-    }
+/** True when one more network failure ends this selection's tries (finishNetFail). */
+bool nextNetFailGivesUp() {
+  const uint32_t gen = s_job_generation.load();
+  const uint8_t count = gen == s_net_fail_generation ? s_net_fail_count : 0;
+  return count + 1 >= kNetFailGiveUp;
+}
+
+const char* sourceName(Source s) {
+  switch (s) {
+    case Source::Planespotters:
+      return "planespotters";
+    case Source::AirportData:
+      return "airport-data";
+    default:
+      return "none";
   }
-  out[n] = '\0';
+}
+
+/** One line per finished lookup (what was shown and from where), for the logs. */
+void logResult(const char* result, const char* detail) {
+  Serial.printf("[photo] result %s %s type=%s: %s %s\n", s_job_callsign, s_job_hex,
+                s_job_type[0] != '\0' ? s_job_type : "-", result, detail);
 }
 
 /**
- * One Wikipedia search. Picks the best-ranked result that has a thumbnail AND whose
- * title contains one of the model tokens (so "Glasair SH-4 GlaStar" never lands on
- * the manufacturer page or an engine article).
+ * The exact-airframe lookups for s_job_hex (cached per hex): Planespotters, then
+ * airport-data.com when Planespotters has no photo. Returns nullptr when the job has
+ * already been finished here (selection changed, or a network failure to retry).
  */
-bool wikiSearch(const char* query_text, char tokens[][24], int token_count, MetaEntry* out) {
-  char query[160] = {};
-  size_t q = 0;
-  for (const char* p = query_text; *p != '\0' && q + 4 < sizeof(query); ++p) {
-    const unsigned char c = static_cast<unsigned char>(*p);
-    if (isalnum(c) || c == '-' || c == '.') {
-      query[q++] = static_cast<char>(c);
-    } else {
-      snprintf(query + q, sizeof(query) - q, "%%%02X", c);
-      q += 3;
+MetaEntry* resolveExact() {
+  MetaEntry* meta = findMeta(s_job_hex);
+  if (meta != nullptr) {
+    return meta;
+  }
+  MetaEntry local = {};
+  copyField(local.hex, sizeof(local.hex), s_job_hex);
+  if (s_job_hex[0] == '~') {
+    // A non-ICAO (TIS-B) address: there is no airframe to look up anywhere.
+    local.resolved = true;
+    local.resolved_ms = millis();
+    meta = allocMeta(s_job_hex);
+    *meta = local;
+    return meta;
+  }
+  Fetch got = fetchPlanespotters(s_job_hex, &local);
+  if (got == Fetch::Cancelled) {
+    finishJob(JobEnd::SoftFail);
+    return nullptr;
+  }
+  if (got == Fetch::NetFail && !nextNetFailGivesUp()) {
+    // Network blip — retry soon. Do not cache a miss, or a blip blanks the photo.
+    finishNetFail();
+    return nullptr;
+  }
+  if (got == Fetch::NetFail) {
+    // Planespotters keeps failing: go on without it (airport-data, then the type
+    // photo) and only trust this result for a minute.
+    local.partial = true;
+  }
+  if (got != Fetch::Found) {
+    // Second exact source: a new TLS session, so let the last one's buffers go first.
+    services::https::drainTlsHeapAfterSession(400);
+    if (jobCancelled()) {
+      finishJob(JobEnd::SoftFail);
+      return nullptr;
+    }
+    const Fetch ad =
+        services::https::heapReadyForPhoto() ? fetchAirportData(s_job_hex, &local) : Fetch::NetFail;
+    if (ad == Fetch::Cancelled) {
+      finishJob(JobEnd::SoftFail);
+      return nullptr;
+    }
+    if (ad == Fetch::NetFail) {
+      local.partial = true;
     }
   }
-  char url[384];
-  snprintf(url, sizeof(url),
-           "https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2"
-           "&generator=search&gsrlimit=5&gsrsearch=%s&prop=pageimages&piprop=thumbnail"
-           "&pithumbsize=%d",
-           query, kMaxPhotoW * 2);
-
-  services::https::SecureClient client;
-  client.setInsecure();
-  client.setTimeout(config::kAircraftPhotoTimeoutMs / 1000U);
-  HTTPClient http;
-  http.setReuse(false);
-  http.setTimeout(config::kAircraftPhotoTimeoutMs);
-  // Wikimedia asks API clients for a descriptive User-Agent.
-  http.setUserAgent(config::kPlanespottersUserAgent);
-  if (!http.begin(client, url)) {
-    return false;
-  }
-  const int code = http.GET();
-  if (code != HTTP_CODE_OK) {
-    Serial.printf("[photo] wiki HTTP %d for \"%s\"\n", code, query_text);
-    http.end();
-    return false;
-  }
-  const String payload = http.getString();
-  http.end();
-  if (payload.isEmpty() || payload.length() > 24576) {
-    return false;
-  }
-  JsonDocument doc;
-  if (deserializeJson(doc, payload)) {
-    return false;
-  }
-  JsonArray pages = doc["query"]["pages"].as<JsonArray>();
-  if (pages.isNull()) {
-    return false;
-  }
-  int best_index = 1 << 30;
-  const char* best_src = nullptr;
-  const char* best_title = nullptr;
-  for (JsonObject page : pages) {
-    const char* src = page["thumbnail"]["source"] | "";
-    const char* title = page["title"] | "";
-    const int index = page["index"] | 99;
-    if (src[0] == '\0' || index >= best_index) {
-      continue;
-    }
-    char norm_title[96];
-    normalizeToken(title, norm_title, sizeof(norm_title));
-    bool match = false;
-    for (int t = 0; t < token_count && !match; ++t) {
-      match = tokens[t][0] != '\0' && strstr(norm_title, tokens[t]) != nullptr;
-    }
-    if (match) {
-      best_index = index;
-      best_src = src;
-      best_title = title;
-    }
-  }
-  if (best_src == nullptr) {
-    return false;
-  }
-  out->has_photo = true;
-  strncpy(out->thumb_url, best_src, sizeof(out->thumb_url) - 1);
-  out->thumb_url[sizeof(out->thumb_url) - 1] = '\0';
-  strncpy(out->photographer, "Type photo - Wikipedia", sizeof(out->photographer) - 1);
-  Serial.printf("[photo] wiki type photo \"%s\" -> \"%s\"\n", query_text, best_title);
-  return true;
-}
-
-/**
- * No Planespotters photo for this airframe: use a Wikipedia photo of the aircraft
- * TYPE, credited "Type photo - Wikipedia". Model tokens are the words after the
- * manufacturer that are >= 3 chars once normalized (e.g. "172", "r44", "glastar",
- * "a320neo"). No confident match -> no photo (better than a wrong one).
- */
-bool fetchWikipediaTypePhoto(const char* icao_type, MetaEntry* out) {
-  if (icao_type == nullptr || icao_type[0] == '\0' || out == nullptr) {
-    return false;
-  }
-  char name[64] = {};
-  if (!services::aircraft_type::lookupDescription(icao_type, name, sizeof(name)) ||
-      name[0] == '\0') {
-    return false;
-  }
-  char tokens[6][24] = {};
-  int token_count = 0;
-  const char* last_word = nullptr;
-  {
-    char copy[64];
-    strncpy(copy, name, sizeof(copy) - 1);
-    copy[sizeof(copy) - 1] = '\0';
-    int word = 0;
-    for (char* tok = strtok(copy, " /"); tok != nullptr && token_count < 6;
-         tok = strtok(nullptr, " /"), ++word) {
-      if (word == 0) {
-        continue;  // manufacturer
-      }
-      char norm[24];
-      normalizeToken(tok, norm, sizeof(norm));
-      if (strlen(norm) >= 3) {
-        strncpy(tokens[token_count++], norm, sizeof(tokens[0]) - 1);
-      }
-    }
-    const char* sp = strrchr(name, ' ');
-    last_word = (sp != nullptr) ? sp + 1 : nullptr;
-  }
-  if (token_count == 0) {
-    return false;
-  }
-  if (wikiSearch(name, tokens, token_count, out)) {
-    return true;
-  }
-  // e.g. "Glasair SH-4 GlaStar" only finds the maker; "GlaStar" finds the article.
-  if (last_word != nullptr && strlen(last_word) >= 3) {
-    return wikiSearch(last_word, tokens, token_count, out);
-  }
-  return false;
+  local.resolved = true;
+  local.resolved_ms = millis();
+  meta = allocMeta(s_job_hex);
+  *meta = local;
+  return meta;
 }
 
 void photoJob() {
@@ -841,42 +1039,25 @@ void photoJob() {
     return;
   }
 
-  MetaEntry* meta = findMeta(s_job_hex);
-  MetaEntry local = {};
+  MetaEntry* meta = resolveExact();
   if (meta == nullptr) {
-    if (!fetchJsonMeta(s_job_hex, &local)) {
-      // Network/parse failure — soft retry. Do not poison the meta cache as
-      // "no photo" or a blip permanently blanks the image slot.
-      finishNetFail();
-      return;
-    }
-    meta = allocMeta(s_job_hex);
-    if (meta != nullptr) {
-      *meta = local;
-    } else {
-      meta = &local;
-    }
+    return;  // finished inside
   }
-
   if (!selectionMatches(s_job_callsign, s_job_generation)) {
     finishJob(JobEnd::SoftFail);
     return;
   }
 
-  if ((!meta->has_photo || meta->thumb_url[0] == '\0') && s_job_type[0] != '\0' &&
-      !meta->wiki_tried) {
-    meta->wiki_tried = true;
-    if (fetchWikipediaTypePhoto(s_job_type, meta) &&
-        !selectionMatches(s_job_callsign, s_job_generation)) {
-      finishJob(JobEnd::SoftFail);
-      return;
-    }
-  }
-  if (!meta->has_photo || meta->thumb_url[0] == '\0') {
-    // Genuine empty Planespotters result — cache as resolved miss.
-    if (meta == &local && selectionMatches(s_job_callsign, s_job_generation)) {
-      cacheNegativeMeta(s_job_hex);
-    }
+  // The exact airframe's photo, else the Wikipedia photo of its type (flash table).
+  char src_url[kMaxSourceUrl];
+  const char* credit = nullptr;
+  const bool exact = exactImageUrl(meta, src_url, sizeof(src_url));
+  if (exact) {
+    credit = meta->photographer;
+  } else if (!meta->type_broken && typePhotoUrl(s_job_type, src_url, sizeof(src_url))) {
+    credit = kTypePhotoCredit;
+  } else {
+    logResult("none", meta->partial ? "(lookup incomplete)" : "");
     clearDecoded();
     finishJob(JobEnd::HardFail);
     return;
@@ -889,15 +1070,47 @@ void photoJob() {
   }
 
   PsramPayload jpeg;
-  if (!fetchJpeg(meta->thumb_url, &jpeg)) {
+  const Fetch got = fetchJpeg(src_url, &jpeg, !exact);
+  if (got == Fetch::Cancelled) {
+    finishJob(JobEnd::SoftFail);
+    return;
+  }
+  if (got == Fetch::NetFail) {
     // Network/proxy blip or scrollaway mid-download — soft so we retry soon.
     finishNetFail();
     return;
   }
-
   const bool decoded =
-      decodeJpegToFrame(jpeg.data, jpeg.len, s_job_callsign, s_job_hex, meta->photographer);
-  finishJob(decoded ? JobEnd::Ok : JobEnd::HardFail);
+      got == Fetch::Found &&
+      decodeJpegToFrame(jpeg.data, jpeg.len, s_job_callsign, s_job_hex, credit);
+  if (decoded) {
+    logResult(exact ? sourceName(meta->source) : "type-photo", "");
+    finishJob(JobEnd::Ok);
+    services::https::drainTlsHeapAfterSession(200);
+    return;
+  }
+  if (jobCancelled()) {
+    finishJob(JobEnd::SoftFail);
+    return;
+  }
+  // This image will not load or decode: move this airframe on to its next image
+  // (airport-data's own thumbnail, then the type photo) and requeue in 0.6 s.
+  Serial.printf("[photo] %s image unusable (%s): %.90s\n", s_job_hex,
+                got == Fetch::Miss ? "HTTP 4xx" : "decode", src_url);
+  if (!exact) {
+    meta->type_broken = true;
+  } else if (meta->source == Source::AirportData && meta->exact_stage == 0) {
+    meta->exact_stage = 1;
+  } else {
+    meta->exact_stage = 2;
+  }
+  if (knownNothingToShow(meta, s_job_type)) {
+    logResult("none", "(images failed)");
+    clearDecoded();
+    finishJob(JobEnd::HardFail);
+  } else {
+    finishJob(JobEnd::SoftFail);
+  }
   services::https::drainTlsHeapAfterSession(200);
 }
 
@@ -911,13 +1124,12 @@ bool queuePhotoJob() {
   if (static_cast<long>(millis() - s_retry_after_ms) < 0) {
     return false;
   }
-  // Skip network if we already know there is no photo.
-  MetaEntry* known = findMeta(s_wanted_hex);
-  if (known != nullptr && known->resolved && !known->has_photo) {
+  // Skip network if we already know there is nothing to show.
+  if (knownNothingToShow(findMeta(s_wanted_hex), s_wanted_type)) {
     return false;
   }
   // Skip if already showing this aircraft's photo.
-  if (decodedMatches(s_wanted_callsign)) {
+  if (decodedMatches(s_wanted_callsign, s_wanted_hex)) {
     strncpy(s_ready_callsign, s_wanted_callsign, sizeof(s_ready_callsign) - 1);
     s_ready_ok = true;
     s_ready = true;
@@ -966,10 +1178,13 @@ void onFlightDetailSelected(const char* callsign, const char* hex, bool immediat
     s_retry_after_ms = 0;
     s_hard_done_generation = 0;
     // Drop pixels for a different aircraft so scrollaway never shows a stale frame.
+    // Compare the hex too: two planes can share a callsign (flight-school callsigns),
+    // and the second one used to show the first one's photo.
     {
       DecodedLock lock;
       if (!(s_decoded.valid && callsign != nullptr &&
-            strcmp(s_decoded.callsign, callsign) == 0)) {
+            strcmp(s_decoded.callsign, callsign) == 0 &&
+            strcmp(s_decoded.hex, norm_hex) == 0)) {
         clearDecodedLocked();
       }
     }
@@ -1007,9 +1222,8 @@ void tickDebounce(unsigned long now_ms) {
     // Retry queue if a prior attempt failed while ADS-B worker was busy.
     if (!s_job_queued && !s_job_running && s_wanted_hex[0] != '\0' &&
         static_cast<long>(now_ms - s_retry_after_ms.load()) >= 0 &&
-        !decodedMatches(s_wanted_callsign)) {
-      MetaEntry* meta = findMeta(s_wanted_hex);
-      if (meta == nullptr || (meta->has_photo && meta->thumb_url[0] != '\0')) {
+        !decodedMatches(s_wanted_callsign, s_wanted_hex)) {
+      if (!knownNothingToShow(findMeta(s_wanted_hex), s_wanted_type)) {
         queuePhotoJob();
       }
     }
@@ -1079,11 +1293,10 @@ bool settled(const char* callsign) {
   if (s_debounce_pending || s_job_queued || s_job_running) {
     return false;
   }
-  if (decodedMatches(callsign)) {
+  if (decodedMatches(callsign, s_wanted_hex)) {
     return true;
   }
-  MetaEntry* meta = findMeta(s_wanted_hex);
-  if (meta != nullptr && meta->resolved && !meta->has_photo) {
+  if (knownNothingToShow(findMeta(s_wanted_hex), s_wanted_type)) {
     return true;
   }
   const uint32_t hard_done = s_hard_done_generation.load();
