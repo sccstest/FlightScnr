@@ -501,7 +501,9 @@ bool fetchOpenMeteo(HTTPClient& http, WiFiClientSecure& client, double lat, doub
   url += String(lat, 5);
   url += "&longitude=";
   url += String(lon, 5);
-  url += "&current=temperature_2m,relative_humidity_2m,weather_code";
+  // cloud_cover* / visibility / dew point: the cloud-awareness fallback (services/ceiling).
+  url += "&current=temperature_2m,relative_humidity_2m,weather_code,cloud_cover,"
+         "cloud_cover_low,visibility,dew_point_2m";
   url += "&daily=weather_code,temperature_2m_max,temperature_2m_min,"
          "precipitation_probability_max,sunrise,sunset";
   url += "&timezone=auto&forecast_days=";

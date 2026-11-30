@@ -34,6 +34,8 @@ enum class Feature : uint8_t {
   Trails,             ///< fading track behind each plane
   DayNightMap,        ///< light map by day, dark map after sunset (needs a dark bake)
   Landmarks,          ///< small labels for nearby airports
+  CloudAware,         ///< planes above the cloud base / beyond the visibility drawn faded,
+                      ///< a sky line, no "go look" alerts for them (services/ceiling)
   Count
 };
 

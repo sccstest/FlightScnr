@@ -31,6 +31,7 @@
 #include "services/map_center.h"
 #include "services/radar_basemap.h"
 #include "services/rain_radar.h"
+#include "services/ceiling.h"
 #include "services/route_lookup.h"
 #include "services/aircraft_photo.h"
 #include "services/settings_web.h"
@@ -3015,6 +3016,8 @@ static void loopBody() {
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
   services::rain::tick(g_screen == AppScreen::Radar && g_radar_visible,
                        WiFi.status() == WL_CONNECTED);
+  services::ceiling::tick(g_screen == AppScreen::Radar && g_radar_visible,
+                          WiFi.status() == WL_CONNECTED);
 #endif
   services::tzlookup::tick();
   perfMark(kPerfRainTz);

@@ -53,6 +53,11 @@ void buildOpenMeteoFilter(JsonDocument& filter) {
   current["temperature_2m"] = true;
   current["relative_humidity_2m"] = true;
   current["weather_code"] = true;
+  current["cloud_cover"] = true;
+  current["cloud_cover_low"] = true;
+  current["visibility"] = true;
+  current["dew_point_2m"] = true;
+  filter["elevation"] = true;
 
   JsonObject daily = filter["daily"].to<JsonObject>();
   daily["time"] = true;
@@ -82,6 +87,15 @@ bool parseOpenMeteo(JsonDocument& doc, WeatherData* out) {
   out->current_temp = current["temperature_2m"].as<float>();
   out->current_humidity = current["relative_humidity_2m"].as<int>();
   out->current_code = wmoToWeatherCode(current["weather_code"].as<int>());
+  // Sky fields for cloud awareness; absent in older responses (stay -1 / invalid).
+  out->cloud_pct = current["cloud_cover"].is<int>() ? current["cloud_cover"].as<int>() : -1;
+  out->cloud_low_pct =
+      current["cloud_cover_low"].is<int>() ? current["cloud_cover_low"].as<int>() : -1;
+  out->visibility_m =
+      current["visibility"].is<float>() ? current["visibility"].as<float>() : -1.0f;
+  out->dew_point_valid = current["dew_point_2m"].is<float>();
+  out->dew_point = out->dew_point_valid ? current["dew_point_2m"].as<float>() : 0.0f;
+  out->elevation_m = doc["elevation"].is<float>() ? doc["elevation"].as<float>() : 0.0f;
 
   JsonObjectConst daily = doc["daily"].as<JsonObjectConst>();
   if (!daily.isNull()) {

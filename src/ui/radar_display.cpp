@@ -19,6 +19,7 @@
 #include "services/adsb_client.h"
 #include "services/aircraft_alert.h"
 #include "services/aircraft_type_lookup.h"
+#include "services/ceiling.h"
 #include "services/airport_landmarks.h"
 #include "services/https_lock.h"
 #include "services/radar_basemap.h"
@@ -143,6 +144,9 @@ static_assert(services::adsb::kMaxAircraft <= label_layout::kMaxTargets,
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
 /** Planes that left keep being drawn while they fade out (see "Plane fades"). */
 constexpr size_t kMaxGhosts = services::adsb::kMaxAircraft;
+/** Cloud awareness: opacity of a plane (and its tag) you could not see from the
+ *  ground, about half, like a plane seen through thin cloud. */
+constexpr uint8_t kCloudAlpha = 120;
 #else
 constexpr size_t kMaxGhosts = 0;
 #endif
@@ -588,6 +592,10 @@ struct PlaneView {
   int8_t motion_slot = -1;   ///< plane_motion slot when gliding, else -1
   /** Plane fades (4C): opacity as drawn now, and when it began to fade in. */
   uint8_t alpha = 255;
+  /** Cloud awareness (4C): opacity for a plane you could not see from the ground
+   *  (above the cloud base / beyond the visibility), 255 otherwise. Set when the view
+   *  is built, drawn on top of `alpha` (drawnAlpha()). */
+  uint8_t cloud = 255;
   uint32_t fade_start_ms = 0;
   uint32_t key = 0;          ///< identity (label key) this view was built for
   int8_t trail_slot = -1;    ///< plane_trails slot (4C), else -1
@@ -1674,6 +1682,7 @@ void fillAircraftLabelKeys(const services::adsb::Aircraft* planes, size_t n) {
 bool linkBadgeBox(IntRect* out);
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
 bool rainLabelRect(IntRect* out);
+bool skyLineRect(IntRect* out);
 bool muteIconShown();
 IntRect muteIconRect();
 #endif
@@ -1713,6 +1722,9 @@ label_layout::Geometry labelGeometry() {
     addBlocked(&geom, bx, by, bw, bh);
   }
   if (rainLabelRect(&r)) {
+    addBlocked(&geom, r.x, r.y, r.w, r.h);
+  }
+  if (skyLineRect(&r)) {
     addBlocked(&geom, r.x, r.y, r.w, r.h);
   }
   if (muteIconShown()) {
@@ -1798,6 +1810,10 @@ uint32_t viewsSignature() {
   const double clon = services::map_center::longitude();
   mix(&clat, sizeof(clat));
   mix(&clon, sizeof(clon));
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  const uint32_t sky = services::ceiling::revision();  // which planes are in cloud
+  mix(&sky, sizeof(sky));
+#endif
   const uint8_t flags = (ui::displayPrefsHideBlipDetails() ? 1 : 0) |
                         (services::alert::typeColorsEnabled() ? 2 : 0);
   mix(&flags, sizeof(flags));
@@ -2113,6 +2129,13 @@ void refreshPlaneViews() {
 #endif
     v.emergency = p.isEmergencySquawk();
     v.highlighted = inside && services::alert::isHighlighted(p);
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+    // Cloud awareness: behind cloud, like the sky would show it. Decided here, not
+    // while drawing, so region rebuilds draw exactly what a full one does.
+    if (services::ceiling::planeHidden(p)) {
+      v.cloud = kCloudAlpha;
+    }
+#endif
     const char* notable_tag = nullptr;
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
     if (inside) {
@@ -3818,6 +3841,14 @@ void drawMilitaryBrackets(int cx, int cy, uint16_t color) {
 }
 #endif
 
+/** Opacity a view's parts are drawn at: its fade, times its cloud opacity. */
+uint8_t drawnAlpha(const PlaneView& v) {
+  if (v.cloud >= 255) {
+    return v.alpha;
+  }
+  return static_cast<uint8_t>((static_cast<uint32_t>(v.alpha) * v.cloud + 127) / 255);
+}
+
 /** One plane part at opacity `alpha` (see drawAtAlpha()); elsewhere than the 4C, as is. */
 template <typename DrawFn>
 bool faded(const IntRect& bounds, uint8_t alpha, DrawFn&& draw) {
@@ -3854,7 +3885,7 @@ void drawAircraftLayer() {
   auto paintDot = [&](const PlaneView& v, const services::adsb::Aircraft& plane) {
     const IntRect b = dotBounds(v);
     paintClippedItem(b, [&](const hardware::RowClip* clip) {
-      return faded(b, v.alpha, [&] {
+      return faded(b, drawnAlpha(v), [&] {
         return aircraft_symbol::drawCompact(*s_draw, v.x, v.y, v.disp_track, v.base_color,
                                             &plane, clip);
       });
@@ -3867,7 +3898,7 @@ void drawAircraftLayer() {
       if (clip != nullptr && v.military) {
         return false;  // the brackets are strokes: they do not clip
       }
-      return faded(b, v.alpha, [&] {
+      return faded(b, drawnAlpha(v), [&] {
         const uint16_t color = viewColor(v, pulse_on);
         if (!aircraft_symbol::draw(*s_draw, v.x, v.y, v.disp_track, color, &plane, clip)) {
           return false;
@@ -3887,7 +3918,7 @@ void drawAircraftLayer() {
     }
     const IntRect b = tagBounds(v);
     paintClippedItem(b, [&](const hardware::RowClip* clip) {
-      return faded(b, v.alpha, [&] { return drawTagForView(v, clip); });
+      return faded(b, drawnAlpha(v), [&] { return drawTagForView(v, clip); });
     });
   };
   const bool tags_shown = !ui::displayPrefsHideBlipDetails();
@@ -4422,6 +4453,98 @@ bool rainLabelRect(IntRect* out) {
   *out = grownRect(IntRect{rainLabelRightX() - w, rainLabelMidY() - h / 2, w, h}, ui::sc(3));
   return true;
 }
+
+// --- Sky line (look switch "Cloud awareness", 4C) -------------------------------------
+// "Overcast 1,200 ft · 3 mi" at the right edge, just above the E cardinal's spot (the
+// rain time sits just below it): weather notes share that edge, clear of the status
+// pill and overhead sign (bottom), the range labels (W-SW), the mute icon (left) and
+// the launch / ISS banner (top). Drawn into the background sprite with the grid labels,
+// so it costs nothing per frame; airport labels and tags keep off it. Nothing is drawn
+// on a clear day (no ceiling, visibility 10 mi or more) or when the sky is unknown:
+// the line is there to explain faded planes, and a gift on a desk should stay quiet.
+
+int skyLineRightX() { return rainLabelRightX(); }
+/** The smallest tag text: quieter than the rain time and the airport labels. */
+UiTextStyle skyLineStyle() { return displayFontTagLevel(2); }
+int skyLineMidY() { return radar::kCenterY - ui::sc(22); }
+
+bool skyLineText(char* main, size_t main_len, char* vis, size_t vis_len) {
+  return services::ceiling::skyLine(radar::distanceUnit() == radar::DistanceUnit::Km, main,
+                                    main_len, vis, vis_len);
+}
+
+/** Width of the dot separator between the parts. */
+int skyLineDotW() { return ui::sc(9); }
+
+/** Text box of the line (no margin); false when there is none. */
+bool skyLineBox(PlaneGfx& gfx, IntRect* out, int* main_w) {
+  char main[40];
+  char vis[16];
+  if (!skyLineText(main, sizeof(main), vis, sizeof(vis))) {
+    return false;
+  }
+  displayFontApply(gfx, skyLineStyle());
+  const int mw = gfx.textWidth(main);
+  const int w = mw + (vis[0] != '\0' ? skyLineDotW() + gfx.textWidth(vis) : 0);
+  const int h = gfx.fontHeight();
+  *out = IntRect{skyLineRightX() - w, skyLineMidY() - h / 2, w, h};
+  if (main_w != nullptr) {
+    *main_w = mw;
+  }
+  return true;
+}
+
+void drawSkyLine() {
+  char main[40];
+  char vis[16];
+  IntRect box;
+  int main_w = 0;
+  if (!skyLineText(main, sizeof(main), vis, sizeof(vis)) ||
+      !skyLineBox(*s_draw, &box, &main_w)) {
+    return;
+  }
+  // Ink by the map under it, like the airport labels: dark grey on light maps, light
+  // grey on dark ones, with a one-pixel rim of the opposite tone so it reads on a
+  // busy chart. Lightness only (the owner is red-green colour blind).
+  uint8_t luma = 0;
+  const IntRect under = clampRectToScreen(box);
+  const bool light = s_bg.gfx().averageLuma(under.x, under.y, under.w, under.h, &luma)
+                         ? luma >= kTagLightBackgroundLuma
+                         : services::basemap::lightMapShown();
+  const uint16_t ink = light ? s_draw->color565(55, 57, 64) : s_draw->color565(215, 217, 225);
+  const uint16_t rim = light ? s_draw->color565(250, 250, 250) : s_draw->color565(20, 22, 28);
+  const int mid = box.y + box.h / 2;
+  const int vis_x = box.x + main_w + skyLineDotW();
+  displayFontApply(*s_draw, skyLineStyle());
+  s_draw->setTextColor(rim);
+  s_draw->setTextDatum(TextDatum::MiddleLeft);
+  static const int8_t kRim[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+  for (const auto& d : kRim) {
+    s_draw->drawString(main, box.x + d[0], mid + d[1]);
+    if (vis[0] != '\0') {
+      s_draw->drawString(vis, vis_x + d[0], mid + d[1]);
+    }
+  }
+  s_draw->setTextColor(ink);
+  drawGridLabelString(main, box.x, mid, TextDatum::MiddleLeft);
+  if (vis[0] != '\0') {
+    const int r = std::max(1, ui::sc(3) / 2);
+    const int dot_x = box.x + main_w + skyLineDotW() / 2;
+    s_draw->fillCircle(dot_x, mid, r + 1, rim);
+    s_draw->fillCircle(dot_x, mid, r, ink);
+    drawGridLabelString(vis, vis_x, mid, TextDatum::MiddleLeft);
+  }
+}
+
+/** Where the sky line sits (plus a margin), so tags keep off it. */
+bool skyLineRect(IntRect* out) {
+  IntRect box;
+  if (!skyLineBox(tft, &box, nullptr)) {
+    return false;
+  }
+  *out = grownRect(box, ui::sc(3));
+  return true;
+}
 #endif
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
@@ -4741,6 +4864,11 @@ bool rebuildBackgroundSprite() {
     }
   }
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  if (pixels != nullptr) {
+    const DrawScope scope(s_bg.gfx());
+    drawSkyLine();  // before the airport labels, so they keep off it
+    s_bg.gfx().setTextDatum(TextDatum::TopLeft);
+  }
   // Last, so they keep off every grid label already in the mask.
   if (pixels != nullptr && ui::look::enabled(ui::look::Feature::Landmarks)) {
     const DrawScope scope(s_bg.gfx());
@@ -5607,7 +5735,7 @@ size_t collectAircraftMarkers(CachedAircraftMarker* markers, size_t max_markers)
     marker.text_hash = tagTextHash(v.text);
     marker.disp_track = v.disp_track;
     marker.rect_count = static_cast<uint8_t>(planeDirtyRects(v, marker.rects));
-    marker.alpha = v.alpha;
+    marker.alpha = drawnAlpha(v);
     marker.ghost = ghost;
   };
   size_t count = 0;
@@ -5678,7 +5806,7 @@ bool markerLookChanged(const CachedAircraftMarker& prev, const CachedAircraftMar
   if (prev.color != curr.color || prev.look != curr.look || prev.text_hash != curr.text_hash) {
     return true;
   }
-  // Plane fades: the same parts at another opacity.
+  // Plane fades and cloud awareness: the same parts at another opacity.
   return prev.alpha != curr.alpha;
 }
 
@@ -5793,6 +5921,19 @@ uint32_t s_look_revision = 0;
  * One compare per frame when nothing changed.
  */
 void syncLookSwitches() {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // Cloud awareness: a new report (or one going stale) changes the sky line in the
+  // background and which planes are drawn faded.
+  static uint32_t s_sky_revision = 0;
+  const uint32_t sky = services::ceiling::revision();
+  if (sky != s_sky_revision) {
+    s_sky_revision = sky;
+    s_basemap_bg_stale = true;
+    s_dirty.full = true;
+    s_content_base_valid = false;
+    s_views_valid = false;
+  }
+#endif
   const uint32_t rev = ui::look::revision();
   if (rev == s_look_revision) {
     return;

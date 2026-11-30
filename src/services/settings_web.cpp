@@ -432,7 +432,7 @@ constexpr LookF kLookOrder[] = {
     LookF::PlaneShadows,      LookF::AltitudeShadows, LookF::OverheadMoment,
     LookF::SmoothMotion,      LookF::PlaneFades,      LookF::HeadingLines,  LookF::Trails,
     LookF::TagHalos,          LookF::ClimbArrows,     LookF::RouteOnTags,
-    LookF::MapTone,           LookF::DayNightMap,     LookF::Landmarks,
+    LookF::MapTone,           LookF::DayNightMap,     LookF::CloudAware,    LookF::Landmarks,
     LookF::ScreenTransitions, LookF::TapRipple,       LookF::IdleGlow,      LookF::RimVignette};
 static_assert(sizeof(kLookOrder) / sizeof(kLookOrder[0]) ==
                   static_cast<size_t>(ui::look::Feature::Count),
@@ -440,7 +440,7 @@ static_assert(sizeof(kLookOrder) / sizeof(kLookOrder[0]) ==
 constexpr struct {
   const char* title;
   uint8_t count;
-} kLookGroups[] = {{"Planes", 3}, {"Motion", 4}, {"Tags", 3}, {"Map", 3}, {"Screen", 4}};
+} kLookGroups[] = {{"Planes", 3}, {"Motion", 4}, {"Tags", 3}, {"Map", 4}, {"Screen", 4}};
 
 /** The "Radar look" card: one switch per look feature, named by look::key(). */
 void appendLookCard(char* page, size_t len, size_t* used) {
