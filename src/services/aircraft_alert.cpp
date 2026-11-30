@@ -732,7 +732,11 @@ bool isHighlighted(const services::adsb::Aircraft& ac) {
   if (s_mil_enabled && ac.isMilitary()) {
     return true;
   }
-  if (classAlert(ac)) {
+  // Helicopter / private alerts are about a plane coming over, not the class itself:
+  // with "Alert when: approaching overhead" they blink only while that is true, like
+  // their chime (shouldAlert). Otherwise every helicopter and small plane on the scope
+  // blinked all the time, which at night (white on the dark map) is a sea of flashing.
+  if (classAlert(ac) && (!s_alert_on_approach || approachingOverhead(ac))) {
     return true;
   }
   if (s_emrg_enabled && ac.isEmergencySquawk()) {
