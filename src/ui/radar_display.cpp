@@ -2855,12 +2855,11 @@ void syncStatusPill() {
 }
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
-// --- Radar toasts and edge badges (4C) ---------------------------------------
-// Long-press on the radar shows or hides airliners: a brief centered "Airliners
-// hidden" / "Airliners shown" toast, and a small crossed-out plane at the left edge
-// while they are hidden. A small speaker-with-slash sits at the left edge while Alert
-// Sound is off. All are drawn over the aircraft layer, like the link badge, so every
-// frame keeps them.
+// --- Radar toasts and the muted icon (4C) -------------------------------------
+// Long-press on the radar shows or hides airliners, with a brief centered "Airliners
+// hidden" / "Airliners shown" toast (no lasting badge: on its own it was a puzzle).
+// A small speaker-with-slash sits at the left edge while Alert Sound is off. Both are
+// drawn over the aircraft layer, like the link badge, so every frame keeps them.
 
 enum class ToastKind : uint8_t { Sound, Airliners };
 
@@ -2870,7 +2869,6 @@ ToastKind s_toast_kind = ToastKind::Sound;
 bool s_sound_toast_on = false;  // Sound: sound on. Airliners: airliners shown.
 bool s_sound_toast_drawn = false;
 bool s_mute_icon_drawn = false;
-bool s_airliner_badge_drawn = false;
 
 int muteIconCenterX() { return ui::sc(20); }
 int muteIconRadius() { return ui::sc(12); }
@@ -2881,16 +2879,6 @@ IntRect muteIconRect() {
 }
 
 bool muteIconShown() { return !hardware::buzzerEnabled(); }
-
-// The airliners-hidden badge sits just above the mute icon's spot, so both fit.
-int airlinerBadgeCenterY() { return radar::kCenterY - ui::sc(30); }
-
-IntRect airlinerBadgeRect() {
-  const int r = muteIconRadius() + ui::sc(2);
-  return IntRect{muteIconCenterX() - r, airlinerBadgeCenterY() - r, 2 * r + 1, 2 * r + 1};
-}
-
-bool airlinerBadgeShown() { return services::alert::airlinersHidden(); }
 
 IntRect soundToastRect() {
   // Wide enough for the glyph, the gap and the text plus the rounded ends; text that
@@ -2984,20 +2972,6 @@ void drawAirlinerGlyph(int cx, int cy, int s, uint16_t ink, uint16_t under, bool
     fillThickSegment(cx + s, cy - s, cx - s, cy + s, hw + static_cast<float>(ui::sc(1)), under);
     fillThickSegment(cx + s, cy - s, cx - s, cy + s, hw, ink);
   }
-}
-
-void drawAirlinerBadge() {
-  if (!airlinerBadgeShown()) {
-    return;
-  }
-  const int cx = muteIconCenterX();
-  const int cy = airlinerBadgeCenterY();
-  const int r = muteIconRadius();
-  const uint16_t disc = s_draw->color565(25, 25, 25);
-  const uint16_t ink = s_draw->color565(200, 200, 200);
-  s_draw->fillCircle(cx, cy, r + ui::sc(1), s_draw->color565(90, 90, 90));
-  s_draw->fillCircle(cx, cy, r, disc);
-  drawAirlinerGlyph(cx, cy, ui::sc(7), ink, disc, true);
 }
 
 void drawSoundToast() {
@@ -4390,13 +4364,6 @@ void drawAircraftLayer() {
     }
     if (muteIconShown()) {
       paintItem(mute, [&] { drawMuteIcon(); });
-    }
-    const IntRect air_badge = airlinerBadgeRect();
-    if (s_paint_region == nullptr || regionTouches(*s_paint_region, air_badge)) {
-      s_airliner_badge_drawn = airlinerBadgeShown();
-    }
-    if (airlinerBadgeShown()) {
-      paintItem(air_badge, [&] { drawAirlinerBadge(); });
     }
     const IntRect toast = soundToastRect();
     if (s_paint_region == nullptr || regionTouches(*s_paint_region, toast)) {
@@ -6829,7 +6796,6 @@ void showToast(ToastKind kind, bool on) {
   }
   markRadarRectDirty(grownRect(soundToastRect(), 1));
   markRadarRectDirty(muteIconRect());
-  markRadarRectDirty(airlinerBadgeRect());
 }
 }  // namespace
 
@@ -6848,9 +6814,6 @@ void radarDisplayTickSoundOverlay() {
   // Alert Sound can also change on settings page 3 or the web page.
   if (s_mute_icon_drawn != muteIconShown()) {
     markRadarRectDirty(muteIconRect());
-  }
-  if (s_airliner_badge_drawn != airlinerBadgeShown()) {
-    markRadarRectDirty(airlinerBadgeRect());
   }
 }
 #endif

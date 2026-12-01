@@ -53,8 +53,7 @@ or `pio run -e sim` and then `.pio\build\sim\program.exe --lat … --lon …`.
 - Click = tap. Drag = swipe (the same 140 px threshold as the device).
 - **Hold the mouse button still for about a second** = long-press. On the radar it
   shows or hides airliners and cargo jets (the "Airliners" row on settings page 2),
-  shows an "Airliners hidden" / "Airliners shown" toast, and keeps a small crossed-out
-  plane at the left edge while they are hidden. Alert Sound is on settings page 3; a
+  and shows an "Airliners hidden" / "Airliners shown" toast. Alert Sound is on settings page 3; a
   crossed-out speaker sits at the left edge while it is off.
 - **F12** saves a PNG screenshot to `sim_data/`. **Esc** quits.
 - `--scale 0.8` makes the window smaller. Touch coordinates still map to the 720×720 panel.
