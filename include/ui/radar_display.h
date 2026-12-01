@@ -19,9 +19,13 @@ void radarDisplaySetLinkStatus(RadarLinkStatus status);
 RadarLinkStatus radarDisplayLinkStatus();
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
-/** One-touch mute: show the centered "Sound on" / "Sound off" toast for ~1.5 s. */
+/** Show the centered "Sound on" / "Sound off" toast for ~1.5 s. */
 void radarDisplayShowSoundToast(bool sound_on);
-/** Expire the toast and repaint the muted icon when Alert Sound changes. Call from loop. */
+/** Long-press on the radar: show the centered "Airliners shown" / "Airliners hidden"
+ *  toast for ~1.5 s. */
+void radarDisplayShowAirlinersToast(bool shown);
+/** Expire the toast and repaint the muted icon and the airliners-hidden badge when
+ *  their settings change (also from the settings pages or the web page). Call from loop. */
 void radarDisplayTickSoundOverlay();
 #endif
 /** Repaint this screen rect on the next radar frame (overlays such as the sky banner). */

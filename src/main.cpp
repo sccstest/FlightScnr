@@ -1774,14 +1774,18 @@ void handleInput() {
   handleNavigation();
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
-  // One-touch mute: long-press anywhere on the radar flips Alert Sound (settings
-  // page 3). The touch that long-pressed produces no tap, so no flight detail opens.
+  // One-touch airliners: long-press anywhere on the radar shows or hides airliners and
+  // cargo jets (the "Airliners" row on settings page 2; special ones still show). Alert
+  // Sound stays on settings page 3 and the web page. The touch that long-pressed
+  // produces no tap, so no flight detail opens.
   {
     int16_t lx = 0;
     int16_t ly = 0;
     if (inputConsumeLongPress(&lx, &ly) && g_screen == AppScreen::Radar) {
       ui::fx::touchFeedback(lx, ly);
-      ui::radarDisplayShowSoundToast(hardware::buzzerToggleAlertSound());
+      services::alert::toggleHideAirliners();
+      ui::radarDisplayInvalidateAircraft();
+      ui::radarDisplayShowAirlinersToast(!services::alert::airlinersHidden());
       return;
     }
   }
