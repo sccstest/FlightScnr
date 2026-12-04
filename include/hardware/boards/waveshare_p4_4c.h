@@ -74,8 +74,13 @@
 #define KNOB_DATA_B -1
 #define KNOB_KEY -1
 
-/** Only rotation 0 is implemented by the framebuffer driver so far. */
-#define FLIGHTSCNR_DISPLAY_ROTATION 0
+/** Quarter turns clockwise of the picture on the panel (0-3). 1 = turned 90 degrees to
+ *  the right for the gift stand. The app still draws upright; the panel driver turns
+ *  it (p4_dsi_panel.h) and touch is turned back to match (input_p4.cpp). The desktop
+ *  simulator always shows the upright picture. */
+#ifndef FLIGHTSCNR_DISPLAY_ROTATION
+#define FLIGHTSCNR_DISPLAY_ROTATION 1
+#endif
 
 /* Speaker path: ES8311 codec (I2C 0x18 on the shared bus) + I2S + PA. */
 #define ES8311_I2C_ADDRESS 0x18

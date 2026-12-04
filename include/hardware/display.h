@@ -17,8 +17,15 @@ void displayTick();
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
 namespace hardware {
-/** The framebuffer the DSI scans out. */
+/** The framebuffer the DSI scans out. With a turned panel (FLIGHTSCNR_DISPLAY_ROTATION)
+ *  this is the upright picture the driver turns onto the panel: after writing it
+ *  directly (and writing back from cache), call panelScanoutChanged(). */
 uint16_t* panelScanoutBuffer();
+/** Pixels in this box (inclusive) of panelScanoutBuffer() were written directly and are
+ *  in memory: show them. Needed only on a turned panel; free otherwise. */
+void panelScanoutChanged(int16_t x0, int16_t y0, int16_t x1, int16_t y1);
+/** Turned panel: show everything drawn so far. Call once per loop pass; ~free. */
+void panelSync();
 /** Send later panel writes to `buf` (720x720 RGB565) instead; nullptr = the panel. */
 void panelRedirectWrites(uint16_t* buf);
 /** Bounding box of panel writes since the last call (wherever they landed). */

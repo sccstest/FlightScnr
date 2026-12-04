@@ -12,7 +12,10 @@
  *   - Arduino_P4Dsi: an Arduino_TFT that brings up the DSI bus, sends the
  *     vendor init table and maps writeAddrWindow() onto the bus window.
  *
- * Only rotation 0 is supported for now.
+ * Rotation (FLIGHTSCNR_DISPLAY_ROTATION, board header): the app always draws an
+ * upright 720x720 picture into a buffer of its own; a small task turns each changed
+ * box onto the scanned-out framebuffer (PPA, CPU fallback). Nothing above this
+ * driver knows the screen is turned. Single buffer only.
  */
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
@@ -78,6 +81,10 @@ class P4FramebufferBus : public Arduino_DataBus {
   bool takePresentRows(int16_t* y0, int16_t* y1);
   /** Double buffer: draw into `fb` from now on (after a swap). */
   void switchDrawBuffer(uint16_t* fb) { fb_ = fb; }
+  /** Turned panel: told the box (inclusive) of panel-buffer pixels each flush wrote
+   *  back from cache. Writes that went to a redirect target are not reported. */
+  using FlushListener = void (*)(int16_t x0, int16_t y0, int16_t x1, int16_t y1);
+  void setFlushListener(FlushListener fn) { flush_listener_ = fn; }
 
   bool begin(int32_t speed = GFX_NOT_DEFINED, int8_t dataMode = GFX_NOT_DEFINED) override;
   void beginWrite() override;
@@ -122,6 +129,10 @@ class P4FramebufferBus : public Arduino_DataBus {
   // Rows changed since the last present (double buffer only).
   int16_t present_y0_ = INT16_MAX;
   int16_t present_y1_ = -1;
+  // Box written since the last flush, for the flush listener (turned panel).
+  int16_t flush_x0_ = INT16_MAX;
+  int16_t flush_x1_ = -1;
+  FlushListener flush_listener_ = nullptr;
   uint8_t write_depth_ = 0;
   Arduino_P4Dsi* presenter_ = nullptr;
 
@@ -189,5 +200,22 @@ class Arduino_P4Dsi : public Arduino_TFT {
   /** Start of the open frame, or the last present inside it. */
   unsigned long frame_mark_ms_ = 0;
 };
+
+namespace p4rot {
+/** True once the picture is being turned onto the panel. */
+bool active();
+/** Pixels in this box (inclusive) of the upright picture changed and are written back
+ *  from cache: turn them onto the panel soon. For code that writes the buffer
+ *  hardware::panelScanoutBuffer() returns directly (screen effects). */
+void markChanged(int16_t x0, int16_t y0, int16_t x1, int16_t y1);
+/** Turn what changed since the last call onto the panel. Call once per loop pass;
+ *  does nothing on other tasks or when nothing changed. */
+void sync();
+/** For the [diag] line: "off", "ppa" or "cpu", and the turns done since boot. */
+const char* modeName();
+uint32_t turnCount();
+/** Average and longest turn (us) since the last call. */
+void takeStats(uint32_t* avg_us, uint32_t* max_us);
+}  // namespace p4rot
 
 #endif  // FLIGHTSCNR_BOARD_WAVESHARE_P4_4C

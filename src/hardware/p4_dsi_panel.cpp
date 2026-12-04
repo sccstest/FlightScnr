@@ -16,6 +16,11 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 
+#if !defined(FLIGHTSCNR_SIM)
+#include <driver/ppa.h>
+#include <esp_heap_caps.h>
+#endif
+
 #include <algorithm>
 #include <cstring>
 
@@ -50,6 +55,8 @@ void P4FramebufferBus::markDirty(int16_t y0, int16_t y1) {
   if (y1 > touch_y1_) touch_y1_ = y1;
   if (win_x0_ < touch_x0_) touch_x0_ = win_x0_;
   if (win_x1_ > touch_x1_) touch_x1_ = win_x1_;
+  if (win_x0_ < flush_x0_) flush_x0_ = win_x0_;
+  if (win_x1_ > flush_x1_) flush_x1_ = win_x1_;
   if (presenter_ != nullptr) {
     if (y0 < present_y0_) present_y0_ = y0;
     if (y1 > present_y1_) present_y1_ = y1;
@@ -99,8 +106,12 @@ void P4FramebufferBus::flushDirty() {
   }
   const int16_t y0 = std::max<int16_t>(0, dirty_y0_);
   const int16_t y1 = std::min<int16_t>(static_cast<int16_t>(fb_h_ - 1), dirty_y1_);
+  const int16_t x0 = std::max<int16_t>(0, flush_x0_);
+  const int16_t x1 = std::min<int16_t>(static_cast<int16_t>(fb_w_ - 1), flush_x1_);
   dirty_y0_ = INT16_MAX;
   dirty_y1_ = -1;
+  flush_x0_ = INT16_MAX;
+  flush_x1_ = -1;
   if (y1 < y0) {
     return;
   }
@@ -108,6 +119,10 @@ void P4FramebufferBus::flushDirty() {
   const size_t bytes = static_cast<size_t>(y1 - y0 + 1) * fb_w_ * sizeof(uint16_t);
   esp_cache_msync(start, bytes,
                   ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+  // Turned panel: these pixels are in memory now, so the turn task may copy them.
+  if (flush_listener_ != nullptr && fb_ == panel_fb_ && x0 <= x1) {
+    flush_listener_(x0, y0, x1, y1);
+  }
 }
 
 inline void P4FramebufferBus::putPixel(uint16_t color) {
@@ -279,6 +294,406 @@ bool IRAM_ATTR onDpiFrameDone(esp_lcd_panel_handle_t, esp_lcd_dpi_panel_event_da
 constexpr unsigned long kMaxUnpresentedMs = 50;
 
 }  // namespace
+
+// ---------------------------------------------------------------------------
+// Turned panel (FLIGHTSCNR_DISPLAY_ROTATION)
+// ---------------------------------------------------------------------------
+// The app draws an upright picture into `s_src` (the bus's panel buffer). Each flush
+// reports the box it wrote; sync() copies the union of those boxes, turned, into the
+// framebuffer the DSI scans out (`s_dst`). The PPA does the turn by DMA; if it fails
+// its boot self-test, an operation or a time limit, the CPU does it instead.
+//
+// Turns run only on the app's own task (the one that started the panel: setup/loop),
+// never on a task of their own: the screen effects and the map decoder drive the PPA
+// from that task too, and a turn task doing PPA work alongside them wedged the PPA
+// on the board (2026-12-04, the screen froze about a minute after boot). sync() runs
+// once per loop pass (main.cpp) and from the flush path at least every kMaxLagMs, so
+// screens that draw inside their own blocking loop (setup, portal) still update.
+
+namespace p4rot {
+namespace {
+
+#if !defined(FLIGHTSCNR_SIM)
+/** A flush on the app task turns the pending box once it is this old. */
+constexpr unsigned long kMaxLagMs = 25;
+/** A PPA turn that takes longer than this is given up on: the CPU turns from then on. */
+constexpr uint32_t kPpaTimeoutMs = 100;
+
+uint8_t s_r = 0;  // quarter turns clockwise
+uint16_t* s_src = nullptr;
+uint16_t* s_dst = nullptr;
+int s_n = 0;  // panel side (square)
+portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+int16_t s_x0 = INT16_MAX;
+int16_t s_y0 = INT16_MAX;
+int16_t s_x1 = -1;
+int16_t s_y1 = -1;
+TaskHandle_t s_owner = nullptr;  // the only task that turns
+bool s_on = false;
+bool s_in_sync = false;
+unsigned long s_last_sync_ms = 0;
+ppa_client_handle_t s_ppa = nullptr;
+SemaphoreHandle_t s_ppa_done = nullptr;
+ppa_srm_rotation_angle_t s_angle = PPA_SRM_ROTATION_ANGLE_0;
+bool s_use_ppa = false;
+uint32_t s_turns = 0;
+uint32_t s_sum_us = 0;  // since the last stats read
+uint32_t s_max_us = 0;
+uint32_t s_stat_n = 0;
+
+/** Where upright (x, y) lands on the panel, n x n, turned r quarter turns clockwise. */
+inline void turnPoint(int r, int n, int x, int y, int* px, int* py) {
+  switch (r) {
+    case 1:
+      *px = n - 1 - y;
+      *py = x;
+      break;
+    case 2:
+      *px = n - 1 - x;
+      *py = n - 1 - y;
+      break;
+    case 3:
+      *px = y;
+      *py = n - 1 - x;
+      break;
+    default:
+      *px = x;
+      *py = y;
+      break;
+  }
+}
+
+/** The panel box an upright box lands in (all inclusive). */
+void turnBox(int r, int n, int x0, int y0, int x1, int y1, int* px0, int* py0, int* px1,
+             int* py1) {
+  int ax = 0, ay = 0, bx = 0, by = 0;
+  turnPoint(r, n, x0, y0, &ax, &ay);
+  turnPoint(r, n, x1, y1, &bx, &by);
+  *px0 = std::min(ax, bx);
+  *px1 = std::max(ax, bx);
+  *py0 = std::min(ay, by);
+  *py1 = std::max(ay, by);
+}
+
+IRAM_ATTR bool onPpaDone(ppa_client_handle_t, ppa_event_data_t*, void* user) {
+  BaseType_t woken = pdFALSE;
+  xSemaphoreGiveFromISR(static_cast<SemaphoreHandle_t>(user), &woken);
+  return woken == pdTRUE;
+}
+
+/** False on an error or the time limit (the caller then turns on the CPU for good). */
+bool ppaTurn(const uint16_t* src, uint16_t* dst, int n, int x0, int y0, int x1, int y1,
+             ppa_srm_rotation_angle_t angle) {
+  int px0 = 0, py0 = 0, px1 = 0, py1 = 0;
+  turnBox(s_r, n, x0, y0, x1, y1, &px0, &py0, &px1, &py1);
+  ppa_srm_oper_config_t op;
+  memset(&op, 0, sizeof(op));
+  op.in.buffer = src;
+  op.in.pic_w = static_cast<uint32_t>(n);
+  op.in.pic_h = static_cast<uint32_t>(n);
+  op.in.block_w = static_cast<uint32_t>(x1 - x0 + 1);
+  op.in.block_h = static_cast<uint32_t>(y1 - y0 + 1);
+  op.in.block_offset_x = static_cast<uint32_t>(x0);
+  op.in.block_offset_y = static_cast<uint32_t>(y0);
+  op.in.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+  op.out.buffer = dst;
+  op.out.buffer_size = static_cast<uint32_t>(n) * static_cast<uint32_t>(n) * sizeof(uint16_t);
+  op.out.pic_w = static_cast<uint32_t>(n);
+  op.out.pic_h = static_cast<uint32_t>(n);
+  op.out.block_offset_x = static_cast<uint32_t>(px0);
+  op.out.block_offset_y = static_cast<uint32_t>(py0);
+  op.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+  op.rotation_angle = angle;
+  op.scale_x = 1.0f;
+  op.scale_y = 1.0f;
+  // Non-blocking plus our own wait: a PPA that never finishes costs one time limit,
+  // not a frozen app.
+  op.mode = PPA_TRANS_MODE_NON_BLOCKING;
+  op.user_data = s_ppa_done;
+  (void)xSemaphoreTake(s_ppa_done, 0);  // drop a stale "done"
+  const esp_err_t err = ppa_do_scale_rotate_mirror(s_ppa, &op);
+  if (err != ESP_OK) {
+    Serial.printf("Display turn: PPA error %s, using the CPU\n", esp_err_to_name(err));
+    return false;
+  }
+  if (xSemaphoreTake(s_ppa_done, pdMS_TO_TICKS(kPpaTimeoutMs)) != pdTRUE) {
+    Serial.printf("Display turn: PPA did not finish in %lu ms (box %d,%d-%d,%d), using the CPU\n",
+                  static_cast<unsigned long>(kPpaTimeoutMs), x0, y0, x1, y1);
+    return false;
+  }
+  return true;
+}
+
+void cpuTurn(const uint16_t* src, uint16_t* dst, int n, int x0, int y0, int x1, int y1) {
+  // 32x32 tiles keep both the row reads and the column writes in cache.
+  constexpr int kTile = 32;
+  for (int ty = y0; ty <= y1; ty += kTile) {
+    const int ey = std::min(y1, ty + kTile - 1);
+    for (int tx = x0; tx <= x1; tx += kTile) {
+      const int ex = std::min(x1, tx + kTile - 1);
+      for (int y = ty; y <= ey; ++y) {
+        const uint16_t* row = src + static_cast<size_t>(y) * n;
+        for (int x = tx; x <= ex; ++x) {
+          int px = 0, py = 0;
+          turnPoint(s_r, n, x, y, &px, &py);
+          dst[static_cast<size_t>(py) * n + px] = row[x];
+        }
+      }
+    }
+  }
+  int px0 = 0, py0 = 0, px1 = 0, py1 = 0;
+  turnBox(s_r, n, x0, y0, x1, y1, &px0, &py0, &px1, &py1);
+  esp_cache_msync(dst + static_cast<size_t>(py0) * n,
+                  static_cast<size_t>(py1 - py0 + 1) * n * sizeof(uint16_t),
+                  ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+}
+
+/**
+ * Turn a small test picture with the PPA and check every pixel against turnPoint().
+ * The PPA's angle is counter-clockwise in some IDF notes, so both candidates are
+ * tried; the first that matches is used. False: no angle matched (CPU turns).
+ */
+bool ppaSelfTest() {
+  constexpr int kN = 64;
+  constexpr size_t kBytes = kN * kN * sizeof(uint16_t);
+  auto* in = static_cast<uint16_t*>(
+      heap_caps_aligned_calloc(128, 1, kBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  auto* out = static_cast<uint16_t*>(
+      heap_caps_aligned_calloc(128, 1, kBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  bool ok = false;
+  if (in != nullptr && out != nullptr) {
+    for (int i = 0; i < kN * kN; ++i) {
+      in[i] = static_cast<uint16_t>(i * 7 + 1);  // every pixel different, none zero
+    }
+    esp_cache_msync(in, kBytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+    // An off-center, non-square box, so a wrong angle or offset cannot pass.
+    constexpr int bx0 = 5, by0 = 9, bx1 = 44, by1 = 30;
+    ppa_srm_rotation_angle_t candidates[2] = {PPA_SRM_ROTATION_ANGLE_0,
+                                              PPA_SRM_ROTATION_ANGLE_0};
+    switch (s_r) {
+      case 1:
+        candidates[0] = PPA_SRM_ROTATION_ANGLE_270;
+        candidates[1] = PPA_SRM_ROTATION_ANGLE_90;
+        break;
+      case 2:
+        candidates[0] = candidates[1] = PPA_SRM_ROTATION_ANGLE_180;
+        break;
+      default:
+        candidates[0] = PPA_SRM_ROTATION_ANGLE_90;
+        candidates[1] = PPA_SRM_ROTATION_ANGLE_270;
+        break;
+    }
+    for (ppa_srm_rotation_angle_t angle : candidates) {
+      memset(out, 0, kBytes);
+      esp_cache_msync(out, kBytes,
+                      ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE);
+      if (!ppaTurn(in, out, kN, bx0, by0, bx1, by1, angle)) {
+        break;
+      }
+      esp_cache_msync(out, kBytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+      int bad = 0;
+      for (int y = by0; y <= by1; ++y) {
+        for (int x = bx0; x <= bx1; ++x) {
+          int px = 0, py = 0;
+          turnPoint(s_r, kN, x, y, &px, &py);
+          bad += out[py * kN + px] != in[y * kN + x] ? 1 : 0;
+        }
+      }
+      bad += out[0] != 0 ? 1 : 0;  // outside the box: untouched
+      Serial.printf("Display turn: PPA angle %d self-test %s (%d bad)\n",
+                    static_cast<int>(angle) * 90, bad == 0 ? "ok" : "failed", bad);
+      if (bad == 0) {
+        s_angle = angle;
+        ok = true;
+        break;
+      }
+    }
+  }
+  heap_caps_free(in);
+  heap_caps_free(out);
+  return ok;
+}
+
+void dropPpa() {
+  s_use_ppa = false;
+  // The client stays registered: unregistering under a transaction that never
+  // finished is not safe, and a registered idle client costs almost nothing.
+}
+#endif  // !FLIGHTSCNR_SIM
+
+}  // namespace
+
+bool active() {
+#if !defined(FLIGHTSCNR_SIM)
+  return s_on;
+#else
+  return false;
+#endif
+}
+
+const char* modeName() {
+#if !defined(FLIGHTSCNR_SIM)
+  if (!s_on) {
+    return "off";
+  }
+  return s_use_ppa ? "ppa" : "cpu";
+#else
+  return "off";
+#endif
+}
+
+uint32_t turnCount() {
+#if !defined(FLIGHTSCNR_SIM)
+  return s_turns;
+#else
+  return 0;
+#endif
+}
+
+void takeStats(uint32_t* avg_us, uint32_t* max_us) {
+#if !defined(FLIGHTSCNR_SIM)
+  *avg_us = s_stat_n > 0 ? s_sum_us / s_stat_n : 0;
+  *max_us = s_max_us;
+  s_sum_us = 0;
+  s_max_us = 0;
+  s_stat_n = 0;
+#else
+  *avg_us = 0;
+  *max_us = 0;
+#endif
+}
+
+void sync() {
+#if !defined(FLIGHTSCNR_SIM)
+  if (!s_on || s_in_sync || xTaskGetCurrentTaskHandle() != s_owner) {
+    return;
+  }
+  int16_t x0, y0, x1, y1;
+  portENTER_CRITICAL(&s_mux);
+  x0 = s_x0;
+  y0 = s_y0;
+  x1 = s_x1;
+  y1 = s_y1;
+  s_x0 = s_y0 = INT16_MAX;
+  s_x1 = s_y1 = -1;
+  portEXIT_CRITICAL(&s_mux);
+  s_last_sync_ms = millis();
+  if (x1 < x0 || y1 < y0) {
+    return;
+  }
+  // Whole 16-pixel cells only (720 = 45 x 16): odd block sizes and offsets are where
+  // DMA engines tend to misbehave.
+  x0 = static_cast<int16_t>(x0 & ~15);
+  y0 = static_cast<int16_t>(y0 & ~15);
+  x1 = static_cast<int16_t>(std::min(s_n - 1, x1 | 15));
+  y1 = static_cast<int16_t>(std::min(s_n - 1, y1 | 15));
+  s_in_sync = true;
+  const uint32_t t0 = micros();
+  if (s_use_ppa && !ppaTurn(s_src, s_dst, s_n, x0, y0, x1, y1, s_angle)) {
+    dropPpa();
+  }
+  if (!s_use_ppa) {
+    cpuTurn(s_src, s_dst, s_n, x0, y0, x1, y1);
+  }
+  const uint32_t us = micros() - t0;
+  ++s_turns;
+  s_sum_us += us;
+  s_max_us = std::max(s_max_us, us);
+  ++s_stat_n;
+  s_in_sync = false;
+#endif
+}
+
+void markChanged(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
+#if !defined(FLIGHTSCNR_SIM)
+  if (!s_on) {
+    return;
+  }
+  const int16_t last = static_cast<int16_t>(s_n - 1);
+  x0 = std::max<int16_t>(0, x0);
+  y0 = std::max<int16_t>(0, y0);
+  x1 = std::min<int16_t>(last, x1);
+  y1 = std::min<int16_t>(last, y1);
+  if (x1 < x0 || y1 < y0) {
+    return;
+  }
+  portENTER_CRITICAL(&s_mux);
+  s_x0 = std::min(s_x0, x0);
+  s_y0 = std::min(s_y0, y0);
+  s_x1 = std::max(s_x1, x1);
+  s_y1 = std::max(s_y1, y1);
+  portEXIT_CRITICAL(&s_mux);
+  // Drawing inside a long blocking loop (setup screens) never reaches loop's sync().
+  if (millis() - s_last_sync_ms >= kMaxLagMs) {
+    sync();
+  }
+#else
+  (void)x0;
+  (void)y0;
+  (void)x1;
+  (void)y1;
+#endif
+}
+
+/**
+ * Start turning: allocate the upright picture and clear both. Call from the app task
+ * (setup): only that task turns. Returns the buffer the app should draw into, or
+ * nullptr (draw to the panel as is).
+ */
+uint16_t* start(uint16_t* panel_fb, int w, int h, uint8_t quarter_turns) {
+#if !defined(FLIGHTSCNR_SIM)
+  quarter_turns &= 3;
+  if (quarter_turns == 0 || panel_fb == nullptr) {
+    return nullptr;
+  }
+  if (w != h) {
+    Serial.println("Display turn: only square panels can be turned");
+    return nullptr;
+  }
+  const size_t bytes = static_cast<size_t>(w) * h * sizeof(uint16_t);
+  auto* upright = static_cast<uint16_t*>(
+      heap_caps_aligned_calloc(128, 1, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (upright == nullptr) {
+    Serial.println("Display turn: no PSRAM for the upright picture, not turned");
+    return nullptr;
+  }
+  esp_cache_msync(upright, bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+  memset(panel_fb, 0, bytes);
+  esp_cache_msync(panel_fb, bytes,
+                  ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE);
+  s_r = quarter_turns;
+  s_src = upright;
+  s_dst = panel_fb;
+  s_n = w;
+  s_owner = xTaskGetCurrentTaskHandle();
+
+  s_ppa_done = xSemaphoreCreateBinary();
+  ppa_client_config_t cc = {};
+  cc.oper_type = PPA_OPERATION_SRM;
+  cc.max_pending_trans_num = 1;
+  ppa_event_callbacks_t cbs = {};
+  cbs.on_trans_done = onPpaDone;
+  if (s_ppa_done != nullptr && ppa_register_client(&cc, &s_ppa) == ESP_OK &&
+      s_ppa != nullptr && ppa_client_register_event_callbacks(s_ppa, &cbs) == ESP_OK) {
+    s_use_ppa = ppaSelfTest();
+  } else {
+    Serial.println("Display turn: no PPA client");
+  }
+  s_on = true;
+  s_last_sync_ms = millis();
+  Serial.printf("Display turn: %d degrees clockwise (%s)\n", quarter_turns * 90,
+                s_use_ppa ? "PPA" : "CPU");
+  return upright;
+#else
+  (void)panel_fb;
+  (void)w;
+  (void)h;
+  (void)quarter_turns;
+  return nullptr;
+#endif
+}
+
+}  // namespace p4rot
 
 bool Arduino_P4Dsi::waitVsync(uint32_t timeout_ms) {
   if (s_vsync_sem == nullptr) {
@@ -556,8 +971,20 @@ void Arduino_P4Dsi::tftInit() {
       fb_bus_->attachFramebuffer(fb_, cfg_.width, cfg_.height);
     }
   } else {
-    fb_bus_->attachFramebuffer(fb_, cfg_.width, cfg_.height);
+    uint16_t* upright = nullptr;
+#if FLIGHTSCNR_DISPLAY_ROTATION != 0
+    upright = p4rot::start(fb_, cfg_.width, cfg_.height, FLIGHTSCNR_DISPLAY_ROTATION);
+#endif
+    fb_bus_->attachFramebuffer(upright != nullptr ? upright : fb_, cfg_.width, cfg_.height);
+    if (upright != nullptr) {
+      fb_bus_->setFlushListener(p4rot::markChanged);
+    }
   }
+#if FLIGHTSCNR_DISPLAY_ROTATION != 0
+  if (doubleBuffered()) {
+    Serial.println("Display turn: not with the double buffer; picture is not turned");
+  }
+#endif
 #if defined(FLIGHTSCNR_DSI_PROBE)
   // Diagnostic build only (-DFLIGHTSCNR_DSI_PROBE=1): loop a visible test forever.
   // Phase 1 is the DSI host's own colour-bar generator (no framebuffer involved);

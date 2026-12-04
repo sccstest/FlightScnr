@@ -19,6 +19,9 @@
 #include "hardware/buzzer.h"
 #include "hardware/board_marker.h"
 #include "hardware/display.h"
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+#include "hardware/p4_dsi_panel.h"
+#endif
 #include "hardware/plane_gfx.h"
 #include "hardware/display_brightness.h"
 #include "hardware/input.h"
@@ -450,6 +453,19 @@ void logDiagLine(const char* tag, unsigned long diag_ivl_ms = config::kDiagLogIn
   const unsigned sweep_fps =
       diag_ivl_sec > 0 ? static_cast<unsigned>(g_diag_sweep_frames / diag_ivl_sec) : 0U;
 
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // "ppa/123/4100us/9800us": turned by the PPA, turns since boot, avg / max turn time.
+  char turn_buf[48];
+  uint32_t turn_avg_us = 0;
+  uint32_t turn_max_us = 0;
+  p4rot::takeStats(&turn_avg_us, &turn_max_us);
+  snprintf(turn_buf, sizeof(turn_buf), "%s/%lu/%luus/%luus", p4rot::modeName(),
+           static_cast<unsigned long>(p4rot::turnCount()),
+           static_cast<unsigned long>(turn_avg_us), static_cast<unsigned long>(turn_max_us));
+#else
+  const char* turn_buf = "off";
+#endif
+
   Serial.printf(
       "[diag] %s uptime=%uh%02um free=%u min=%u ivl_min=%u max_blk=%u psram=%u wifi=%s rssi=%d "
       "screen=%s radar_vis=%d ac=%u ac_in=%u adsb_ok=%s adsb_busy=%u adsb_fail=%u "
@@ -457,7 +473,7 @@ void logDiagLine(const char* tag, unsigned long diag_ivl_ms = config::kDiagLogIn
       "tz_auto=%d tz_resolved=%d tz_busy=%d "
       "https=%d idle=%d hold=%d idle_clk=%d full_draw=%d route_wkr=%d route_pause=%d "
       "sweep_gap=%lums sweep_fps=%u bg=%d ct=%d base=%d detail_sp=%d slow_loops=%u stk_loop=%u "
-      "stk_adsb=%u loop_max=%lums lfs=%s\n",
+      "stk_adsb=%u loop_max=%lums lfs=%s turn=%s\n",
       tag, hours, mins, ESP.getFreeHeap(), ESP.getMinFreeHeap(), g_diag_interval_min_heap,
       ESP.getMaxAllocHeap(), heap_caps_get_free_size(MALLOC_CAP_SPIRAM), wifi_up ? "up" : "down",
       rssi, screenName(g_screen), g_radar_visible ? 1 : 0,
@@ -476,7 +492,7 @@ void logDiagLine(const char* tag, unsigned long diag_ivl_ms = config::kDiagLogIn
       sweep_gap_ms, sweep_fps, ui::radarDisplayDebugBgReady() ? 1 : 0,
       ui::radarDisplayDebugContentReady() ? 1 : 0, ui::radarDisplayDebugContentBaseValid() ? 1 : 0,
       ui::flightDetailSpriteReady() ? 1 : 0, g_diag_slow_loops, loop_stack,
-      services::adsb::fetchTaskStackFreeBytes(), g_loop_max_ms, lfs_buf);
+      services::adsb::fetchTaskStackFreeBytes(), g_loop_max_ms, lfs_buf, turn_buf);
 
   // loop_max resets at the end of this pass, after it has been measured (loop()).
   g_diag_loop_stats_reset_pending = true;
@@ -2928,6 +2944,10 @@ void loop() {
   // backlight finishes a deferred sleep. Both return at once when nothing is moving.
   ui::fx::tick();
   displayTick();
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  // Turned panel: show this pass's drawing and effect frame. Free when upright.
+  hardware::panelSync();
+#endif
 
   // A new OTA image boots "pending verify" and the bootloader rolls it back on any
   // reset before it is confirmed. Waiting for the first adsb.fi fetch (or 30 min) let

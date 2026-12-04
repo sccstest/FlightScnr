@@ -520,6 +520,8 @@ void copyShadowRect(int x0, int y0, int x1, int y1) {
     memcpy(fb + off, s_shadow + off, w * sizeof(uint16_t));
     writeBack(fb + off, w * sizeof(uint16_t));
   }
+  hardware::panelScanoutChanged(static_cast<int16_t>(x0), static_cast<int16_t>(y0),
+                                static_cast<int16_t>(x1), static_cast<int16_t>(y1));
 }
 
 void copyShadowFull() {
@@ -534,6 +536,7 @@ void copyShadowFull() {
     memcpy(fb + off, s_shadow + off, bytes);
     writeBack(fb + off, bytes);
   }
+  hardware::panelScanoutChanged(0, 0, kW - 1, kH - 1);
 }
 
 /** App draws that landed in the shadow since the last call -> panel. */
@@ -800,6 +803,7 @@ void tickAnim(unsigned long now) {
       drawRipple(fb, rt, &a, &b, &c, &d);
     }
   }
+  hardware::panelScanoutChanged(0, 0, kW - 1, kH - 1);  // turned panel: show the frame
   const uint32_t us = micros() - us0;
   s_anim.sum_us += us;
   if (us > s_anim.max_us) s_anim.max_us = us;
@@ -838,6 +842,7 @@ void tickShadow(unsigned long now) {
     return;
   }
   drawRipple(fb, t, &s_ripple.bx0, &s_ripple.by0, &s_ripple.bx1, &s_ripple.by1);
+  hardware::panelScanoutChanged(s_ripple.bx0, s_ripple.by0, s_ripple.bx1, s_ripple.by1);
   s_ripple.box_valid = true;
   s_ripple.last_frame_ms = now;
 }

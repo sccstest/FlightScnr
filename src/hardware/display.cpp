@@ -184,6 +184,12 @@ uint16_t* panelScanoutBuffer() {
   return s_bus != nullptr ? static_cast<P4FramebufferBus*>(s_bus)->panelBuffer() : nullptr;
 }
 
+void panelScanoutChanged(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
+  p4rot::markChanged(x0, y0, x1, y1);
+}
+
+void panelSync() { p4rot::sync(); }
+
 void panelRedirectWrites(uint16_t* buf) {
   if (s_bus != nullptr) {
     static_cast<P4FramebufferBus*>(s_bus)->redirect(buf);

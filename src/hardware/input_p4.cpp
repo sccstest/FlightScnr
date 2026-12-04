@@ -26,6 +26,7 @@
 #include <cstdlib>
 
 #include "hardware/buzzer.h"
+#include "hardware/p4_dsi_panel.h"
 #include "util/loop_watchdog.h"
 
 namespace {
@@ -227,6 +228,38 @@ void initTouchGt911() {
   s_touch_ready = true;
 }
 
+/** Touch arrives in panel pixels; the app draws upright and the driver turns the
+ *  picture FLIGHTSCNR_DISPLAY_ROTATION quarter turns clockwise, so turn touch back. */
+static void panelToUpright(int16_t* x, int16_t* y) {
+#if FLIGHTSCNR_DISPLAY_ROTATION != 0 && !defined(FLIGHTSCNR_SIM)
+  if (!p4rot::active()) {
+    return;  // the driver could not turn the picture: touch stays as it is
+  }
+  const int16_t px = *x;
+  const int16_t py = *y;
+  constexpr int16_t kLast = LCD_WIDTH - 1;  // square panel
+  switch (FLIGHTSCNR_DISPLAY_ROTATION & 3) {
+    case 1:  // upright (x, y) shows at (last - y, x)
+      *x = py;
+      *y = static_cast<int16_t>(kLast - px);
+      break;
+    case 2:
+      *x = static_cast<int16_t>(kLast - px);
+      *y = static_cast<int16_t>(kLast - py);
+      break;
+    case 3:  // upright (x, y) shows at (y, last - x)
+      *x = static_cast<int16_t>(kLast - py);
+      *y = px;
+      break;
+    default:
+      break;
+  }
+#else
+  (void)x;
+  (void)y;
+#endif
+}
+
 void pollTouchGt911() {
   uint8_t status = 0;
   if (!gtReadReg(kGtRegStatus, &status, 1)) {
@@ -250,6 +283,8 @@ void pollTouchGt911() {
       y = static_cast<int16_t>(p[3] | (p[4] << 8));
       x2 = static_cast<int16_t>(p[9] | (p[10] << 8));
       y2 = static_cast<int16_t>(p[11] | (p[12] << 8));
+      panelToUpright(&x, &y);
+      panelToUpright(&x2, &y2);
     } else {
       down = false;
     }
