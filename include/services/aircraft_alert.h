@@ -20,21 +20,21 @@ bool typeColorsEnabled();
 
 /**
  * Predicted closest approach to the radar center (home): true when the aircraft will
- * pass within kOverheadRadiusMi in the next kOverheadLeadSec, or is overhead now and
- * still closing. Straight-line from current track and ground speed. Optional outputs:
- * seconds until closest approach and the predicted miss distance in miles.
+ * pass within config::kAlertMaxMiles in the next kOverheadLeadSec, or is overhead now and
+ * still closing. Straight-line from current track and ground speed; no altitude test.
+ * Optional outputs (set whenever it is closing, even outside that distance): seconds
+ * until closest approach and the predicted miss distance in miles.
  */
-constexpr float kOverheadRadiusMi = 2.0f;
 constexpr float kOverheadLeadSec = 180.0f;
-/** "Overhead (any)" only counts aircraft at or below this (you can see / hear them). */
-constexpr int kOverheadMaxAltFt = 10000;
 bool approachingOverhead(const services::adsb::Aircraft& ac, float* t_sec = nullptr,
                          float* miss_mi = nullptr);
 
-/** Class/watch alerts fire when the aircraft is approaching overhead instead of when
- *  it enters the radar ring (emergency squawks always fire immediately). */
+/** Every alert except an emergency squawk needs the alert zone (config::kAlertMaxMiles,
+ *  config::kAlertMaxAltFt, airborne). On: class/watch alerts fire as soon as the plane
+ *  is predicted to pass within that distance in the next kOverheadLeadSec. Off: when it
+ *  is within that distance. Emergency squawks fire anywhere on the radar either way. */
 bool alertOnApproachEnabled();
-/** Alert for any low aircraft about to pass overhead (yellow ring). */
+/** Alert for any plane in the alert zone about to pass overhead (yellow ring). */
 bool overheadAnyEnabled();
 void toggleAlertOnApproach();
 void toggleOverheadAny();
@@ -52,19 +52,19 @@ void saveHideAirlinersFromForm(const char* checkbox);
 bool hiddenOnRadar(const services::adsb::Aircraft& ac);
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
-/** A low plane passing overhead by "Overhead (any)"'s rules, whatever that alert's
- *  switch: airborne, at or below kOverheadMaxAltFt, and approachingOverhead(). *t_sec
- *  gets the seconds from its fix to the closest approach. For the radar's overhead
- *  moment (ui/overhead_moment). */
+/** A low plane passing overhead by the alert zone, whatever the alert switches:
+ *  airborne, below config::kAlertMaxAltFt, and approachingOverhead() (within
+ *  config::kAlertMaxMiles). *t_sec gets the seconds from its fix to the closest approach.
+ *  For the radar's overhead moment (ui/overhead_moment). */
 bool lowOverheadPass(const services::adsb::Aircraft& ac, float* t_sec);
 
 /**
  * "Go outside and look" alarm for notable aircraft (services/notable_aircraft.h):
- * fires once per pass when one will pass within kNotableRadiusMi in the next
- * kNotableLeadSec, or (very rare types) as soon as it first shows up inside the ring.
- * Plays the Notable chime (alert sound on/off and volume apply) and the magenta/gold ring.
+ * fires once per pass when one is in the alert zone (airborne, below
+ * config::kAlertMaxAltFt, within config::kAlertMaxMiles now or predicted to pass that
+ * close in the next kNotableLeadSec). Plays the Notable chime (alert sound on/off and
+ * volume apply) and the magenta/gold ring.
  */
-constexpr float kNotableRadiusMi = 4.0f;
 constexpr float kNotableLeadSec = 300.0f;
 bool notableAlertEnabled();
 void toggleNotableAlert();
@@ -89,8 +89,9 @@ void saveClassAlertsFromForm(const char* heli_checkbox, const char* private_chec
 void bootLoad();
 
 /** Check aircraft list for new alert-worthy entries; fires buzzer if matched.
- *  Alerts on rising edge: alert-target enters the visible radar ring. Leaving
- *  the ring (or a range change) clears memory so re-entry alerts again. */
+ *  Alerts on rising edge: an alert target on the radar enters the alert zone
+ *  (config::kAlertMaxMiles / kAlertMaxAltFt; emergencies: the radar ring). Leaving it
+ *  (with a little slack) or a range change clears memory so re-entry alerts again. */
 void checkNewAircraft(const services::adsb::Aircraft* list, size_t count);
 
 /** Call after the radar range changes so in-range alert aircraft can fire again. */

@@ -90,8 +90,14 @@ SeenEntry s_seen[kSeenCapacity];
 size_t s_seen_write = 0;
 uint8_t s_seen_range_mi = 0;
 
+/** An aircraft already announced stays announced until it is this far outside the
+ *  alert zone (distance x kKeepSlack, altitude + kKeepSlackFt), so one circling or
+ *  levelling off at the edge does not chime again on every poll. */
+constexpr float kKeepSlack = 1.25f;
+constexpr int kKeepSlackFt = 300;
+
 bool classAlert(const services::adsb::Aircraft& ac);  // helicopter / private alerts
-bool overheadAnyMatch(const services::adsb::Aircraft& ac);
+bool overheadAnyMatch(const services::adsb::Aircraft& ac, bool keep = false);
 
 uint32_t hashCallsign(const char* cs) {
   uint32_t h = 2166136261u;
@@ -134,9 +140,10 @@ void clearSeen() {
   s_seen_write = 0;
 }
 
-bool shouldAlert(const services::adsb::Aircraft& ac);
+/** keep: the slightly wider zone for an aircraft already announced (kKeepSlack). */
+bool shouldAlert(const services::adsb::Aircraft& ac, bool keep = false);
 
-/** Drop hashes for aircraft that left the ring or the ADS-B list. */
+/** Drop hashes for aircraft that left the alert zone, the ring or the ADS-B list. */
 void pruneSeenOutsideRange(const services::adsb::Aircraft* list, size_t count) {
   for (size_t i = 0; i < kSeenCapacity; ++i) {
     if (!s_seen[i].occupied) {
@@ -144,7 +151,7 @@ void pruneSeenOutsideRange(const services::adsb::Aircraft* list, size_t count) {
     }
     bool still_in_range = false;
     for (size_t j = 0; j < count; ++j) {
-      if (!shouldAlert(list[j]) || !ui::radarDisplayIsInRange(list[j])) {
+      if (!shouldAlert(list[j], /*keep=*/true) || !ui::radarDisplayIsInRange(list[j])) {
         continue;
       }
       if (hashAircraft(list[j]) == s_seen[i].hash) {
@@ -320,16 +327,111 @@ void applyWatchRegBlob(const char* blob) {
                       sizeof(s_watch_reg_blob));
 }
 
-bool isAlertTarget(const services::adsb::Aircraft& ac);
-
-bool shouldAlert(const services::adsb::Aircraft& ac) {
-  if (s_emrg_enabled && ac.isEmergencySquawk()) {
-    return true;  // emergencies never wait for an approach
+int altitudeFeet(const services::adsb::Aircraft& ac, bool* on_ground) {
+  *on_ground = false;
+  if (ac.alt[0] == 'g' || ac.alt[0] == 'G') {
+    *on_ground = true;
+    return 0;
   }
-  if (isAlertTarget(ac) && (!s_alert_on_approach || approachingOverhead(ac))) {
+  if (ac.alt[0] == '\0') {
+    return -1;
+  }
+  return atoi(ac.alt);
+}
+
+constexpr float kKmPerMi = 1.609344f;
+
+/** Where the aircraft is now and where it passes closest to home, straight on along its
+ *  current track at its ground speed. */
+struct PassPrediction {
+  float now_mi = 0.0f;   ///< horizontal distance from home now
+  bool closing = false;  ///< false when moving away (then t_sec / miss_mi are not set)
+  float t_sec = 0.0f;    ///< seconds from the fix to the closest approach
+  float miss_mi = 0.0f;  ///< predicted closest distance
+};
+
+PassPrediction predictPass(const services::adsb::Aircraft& ac) {
+  PassPrediction p;
+  float east = 0.0f;
+  float north = 0.0f;
+  float dist = 0.0f;
+  geo::localOffsetKm(services::map_center::latitude(), services::map_center::longitude(),
+                     ac.lat, ac.lon, &east, &north, &dist);
+  p.now_mi = dist / kKmPerMi;
+  // Ground speed knots -> km/s along the ground track (0 deg = north).
+  const float v = ac.gs_knots * 1.852f / 3600.0f;
+  if (v < 0.005f) {  // ~10 kt: hovering / stationary
+    p.closing = true;
+    p.t_sec = 0.0f;
+    p.miss_mi = p.now_mi;
+    return p;
+  }
+  const float rad = ac.track_deg * 0.01745329252f;
+  const float vx = sinf(rad) * v;
+  const float vy = cosf(rad) * v;
+  const float t = -(east * vx + north * vy) / (v * v);  // seconds to closest approach
+  if (t < 0.0f) {
+    return p;  // moving away from home
+  }
+  const float cx = east + vx * t;
+  const float cy = north + vy * t;
+  p.closing = true;
+  p.t_sec = t;
+  p.miss_mi = sqrtf(cx * cx + cy * cy) / kKmPerMi;
+  return p;
+}
+
+/** Airborne with a known altitude below config::kAlertMaxAltFt (+ slack_ft). */
+bool belowAlertCeiling(const services::adsb::Aircraft& ac, int slack_ft = 0) {
+  bool ground = false;
+  const int ft = altitudeFeet(ac, &ground);
+  return !ground && ft >= 0 && ft < config::kAlertMaxAltFt + slack_ft;
+}
+
+/**
+ * The alert zone (config::kAlertMaxMiles / kAlertMaxAltFt): airborne, below the altitude
+ * limit, and within the distance of home now or, when early, predicted to pass within it
+ * in the next lead_sec. keep widens it a little for an aircraft already announced.
+ */
+bool inAlertZone(const services::adsb::Aircraft& ac, bool early, float lead_sec,
+                 bool keep = false) {
+  if (!belowAlertCeiling(ac, keep ? kKeepSlackFt : 0)) {
+    return false;
+  }
+  const float max_mi = config::kAlertMaxMiles * (keep ? kKeepSlack : 1.0f);
+  const PassPrediction p = predictPass(ac);
+  if (p.now_mi <= max_mi) {
     return true;
   }
-  return overheadAnyMatch(ac);
+  return early && p.closing && p.t_sec <= lead_sec && p.miss_mi <= max_mi;
+}
+
+bool isAlertTarget(const services::adsb::Aircraft& ac);
+
+bool shouldAlert(const services::adsb::Aircraft& ac, bool keep) {
+  if (s_emrg_enabled && ac.isEmergencySquawk()) {
+    // Emergencies keep their wide rule: anywhere on the radar, any height, no waiting
+    // for an approach. Rare, and worth watching on the screen even when far off.
+    return true;
+  }
+  if (isAlertTarget(ac) && inAlertZone(ac, s_alert_on_approach, kOverheadLeadSec, keep)) {
+    return true;
+  }
+  return overheadAnyMatch(ac, keep);
+}
+
+/** Aircraft of a kind the owner asked about by identity (notable, military, emergency,
+ *  watch lists): kept visible by the hide filters wherever they are, even outside the
+ *  alert zone where they no longer blink. */
+bool specialAircraft(const services::adsb::Aircraft& ac) {
+#if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
+  if (s_notable_enabled && services::notable::match(ac, nullptr)) {
+    return true;
+  }
+#endif
+  return (s_mil_enabled && ac.isMilitary()) || (s_emrg_enabled && ac.isEmergencySquawk()) ||
+         watchlistContains(ac.callsign) || watchTypeContains(ac.type) ||
+         watchRegContains(ac.registration);
 }
 
 bool isAlertTarget(const services::adsb::Aircraft& ac) {
@@ -395,28 +497,15 @@ bool classAlert(const services::adsb::Aircraft& ac) {
          (s_private_enabled && c == TrafficClass::Private);
 }
 
-int altitudeFeet(const services::adsb::Aircraft& ac, bool* on_ground) {
-  *on_ground = false;
-  if (ac.alt[0] == 'g' || ac.alt[0] == 'G') {
-    *on_ground = true;
-    return 0;
-  }
-  if (ac.alt[0] == '\0') {
-    return -1;
-  }
-  return atoi(ac.alt);
-}
-
-bool overheadAnyMatch(const services::adsb::Aircraft& ac) {
+bool overheadAnyMatch(const services::adsb::Aircraft& ac, bool keep) {
   if (!s_overhead_any) {
     return false;
   }
   if (s_hide_airliners && trafficClass(ac) == TrafficClass::Airline) {
     return false;  // hidden big jets don't pop back in as "overhead"
   }
-  bool ground = false;
-  const int ft = altitudeFeet(ac, &ground);
-  if (ground || ft < 0 || ft > kOverheadMaxAltFt) {
+  // "About to pass overhead": always the early (predicted) test, whatever "Alert when".
+  if (!inAlertZone(ac, /*early=*/true, kOverheadLeadSec, keep)) {
     return false;
   }
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
@@ -426,7 +515,7 @@ bool overheadAnyMatch(const services::adsb::Aircraft& ac) {
     return false;
   }
 #endif
-  return approachingOverhead(ac);
+  return true;
 }
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
@@ -510,27 +599,20 @@ bool checkNotable(const services::adsb::Aircraft* list, size_t count, bool* chim
     if (pass->fired) {
       continue;
     }
-    // approachingOverhead() fills t/miss whenever the aircraft is closing, even when
-    // it is outside the (smaller) overhead radius; t stays -1 when moving away.
-    float t = -1.0f;
-    float miss = 0.0f;
-    approachingOverhead(list[i], &t, &miss);
-    const bool approaching = t >= 0.0f && t <= kNotableLeadSec && miss <= kNotableRadiusMi;
-    const bool appeared = m.rarity == services::notable::Rarity::VeryRare &&
-                          ui::radarDisplayIsInRange(list[i]);
-    if (!approaching && !appeared) {
+    // The same alert zone as every other alert (below config::kAlertMaxAltFt, within
+    // config::kAlertMaxMiles), with a longer look-ahead so there is time to step outside.
+    // A very rare type no longer alarms just for showing up somewhere on the radar.
+    if (!inAlertZone(list[i], /*early=*/true, kNotableLeadSec)) {
       continue;
     }
     pass->fired = true;
     fired = true;
-    if (approaching) {
-      Serial.printf("[alert] NOTABLE %s (%s) type=%s approaching: closest %.1f mi in %.0f s\n",
-                    m.label, list[i].callsign, list[i].type, static_cast<double>(miss),
-                    static_cast<double>(t));
-    } else {
-      Serial.printf("[alert] NOTABLE %s (%s) type=%s appeared in range (very rare)\n",
-                    m.label, list[i].callsign, list[i].type);
-    }
+    const PassPrediction pp = predictPass(list[i]);
+    Serial.printf("[alert] NOTABLE %s (%s) type=%s alt=%s: now %.1f mi, closest %.1f mi in %.0f s\n",
+                  m.label, list[i].callsign, list[i].type, list[i].alt,
+                  static_cast<double>(pp.now_mi),
+                  static_cast<double>(pp.closing ? pp.miss_mi : pp.now_mi),
+                  static_cast<double>(pp.closing ? pp.t_sec : 0.0f));
   }
   if (fired) {
     ui::alertFlashStart(ui::AlertFlashKind::Notable);
@@ -654,16 +736,14 @@ void checkNewAircraft(const services::adsb::Aircraft* list, size_t count) {
     if (s_emrg_enabled && list[i].isEmergencySquawk()) {
       fired_emergency = true;  // the urgent chime wins over any other kind
     }
-    {
-      float t = 0.0f;
-      float miss = 0.0f;
-      if (approachingOverhead(list[i], &t, &miss)) {
-        Serial.printf("[alert] %s approaching: closest %.1f mi in %.0f s\n", list[i].callsign,
-                      static_cast<double>(miss), static_cast<double>(t));
-      }
+    const PassPrediction pp = predictPass(list[i]);
+    if (pp.closing) {
+      Serial.printf("[alert] %s now %.1f mi, closest %.1f mi in %.0f s\n", list[i].callsign,
+                    static_cast<double>(pp.now_mi), static_cast<double>(pp.miss_mi),
+                    static_cast<double>(pp.t_sec));
     }
-    Serial.printf("[alert] %s type=%s reg=%s mil=%d emrg=%d watch=%d wtype=%d wreg=%d squawk=%s\n",
-                  list[i].callsign, list[i].type, list[i].registration,
+    Serial.printf("[alert] %s type=%s reg=%s alt=%s mil=%d emrg=%d watch=%d wtype=%d wreg=%d squawk=%s\n",
+                  list[i].callsign, list[i].type, list[i].registration, list[i].alt,
                   list[i].isMilitary() ? 1 : 0, list[i].isEmergencySquawk() ? 1 : 0,
                   watchlistContains(list[i].callsign) ? 1 : 0,
                   watchTypeContains(list[i].type) ? 1 : 0,
@@ -721,37 +801,16 @@ void notifyRadarResumed() {
 }
 
 bool isHighlighted(const services::adsb::Aircraft& ac) {
+  // Blinks exactly while it would chime (shouldAlert): inside the alert zone, or an
+  // emergency anywhere. Otherwise every helicopter, small plane or tanker on the scope
+  // blinked all the time, which at night (white on the dark map) is a sea of flashing.
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
-  if (s_notable_enabled && services::notable::match(ac, nullptr)) {
+  if (s_notable_enabled && services::notable::match(ac, nullptr) &&
+      inAlertZone(ac, /*early=*/true, kNotableLeadSec)) {
     return true;
   }
 #endif
-  if (overheadAnyMatch(ac)) {
-    return true;
-  }
-  if (s_mil_enabled && ac.isMilitary()) {
-    return true;
-  }
-  // Helicopter / private alerts are about a plane coming over, not the class itself:
-  // with "Alert when: approaching overhead" they blink only while that is true, like
-  // their chime (shouldAlert). Otherwise every helicopter and small plane on the scope
-  // blinked all the time, which at night (white on the dark map) is a sea of flashing.
-  if (classAlert(ac) && (!s_alert_on_approach || approachingOverhead(ac))) {
-    return true;
-  }
-  if (s_emrg_enabled && ac.isEmergencySquawk()) {
-    return true;
-  }
-  if (watchlistContains(ac.callsign)) {
-    return true;
-  }
-  if (watchTypeContains(ac.type)) {
-    return true;
-  }
-  if (watchRegContains(ac.registration)) {
-    return true;
-  }
-  return false;
+  return shouldAlert(ac);
 }
 
 bool pulsePhase() {
@@ -780,43 +839,18 @@ TrafficClass trafficClass(const services::adsb::Aircraft& ac) {
 }
 
 bool approachingOverhead(const services::adsb::Aircraft& ac, float* t_sec, float* miss_mi) {
-  float east = 0.0f;
-  float north = 0.0f;
-  float dist = 0.0f;
-  geo::localOffsetKm(services::map_center::latitude(), services::map_center::longitude(),
-                     ac.lat, ac.lon, &east, &north, &dist);
-  constexpr float kKmPerMi = 1.609344f;
-  const float radius_km = kOverheadRadiusMi * kKmPerMi;
-  // Ground speed knots -> km/s along the ground track (0 deg = north).
-  const float v = ac.gs_knots * 1.852f / 3600.0f;
-  if (v < 0.005f) {  // ~10 kt: hovering / stationary
-    if (t_sec != nullptr) *t_sec = 0.0f;
-    if (miss_mi != nullptr) *miss_mi = dist / kKmPerMi;
-    return dist <= radius_km;
-  }
-  const float rad = ac.track_deg * 0.01745329252f;
-  const float vx = sinf(rad) * v;
-  const float vy = cosf(rad) * v;
-  const float t = -(east * vx + north * vy) / (v * v);  // seconds to closest approach
-  if (t < 0.0f) {
+  const PassPrediction p = predictPass(ac);
+  if (!p.closing) {
     return false;  // moving away from home
   }
-  const float cx = east + vx * t;
-  const float cy = north + vy * t;
-  const float miss = sqrtf(cx * cx + cy * cy);
-  if (t_sec != nullptr) *t_sec = t;
-  if (miss_mi != nullptr) *miss_mi = miss / kKmPerMi;
-  return miss <= radius_km && t <= kOverheadLeadSec;
+  if (t_sec != nullptr) *t_sec = p.t_sec;
+  if (miss_mi != nullptr) *miss_mi = p.miss_mi;
+  return p.miss_mi <= config::kAlertMaxMiles && p.t_sec <= kOverheadLeadSec;
 }
 
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
 bool lowOverheadPass(const services::adsb::Aircraft& ac, float* t_sec) {
-  bool ground = false;
-  const int ft = altitudeFeet(ac, &ground);
-  if (ground || ft < 0 || ft > kOverheadMaxAltFt) {
-    return false;
-  }
-  return approachingOverhead(ac, t_sec);
+  return belowAlertCeiling(ac) && approachingOverhead(ac, t_sec);
 }
 
 bool notableAlertEnabled() { return s_notable_enabled; }
@@ -904,7 +938,7 @@ bool hiddenOnRadar(const services::adsb::Aircraft& ac) {
   if (!s_hide_non_alerted && !s_hide_airliners) {
     return false;
   }
-  if (isHighlighted(ac)) {
+  if (isHighlighted(ac) || specialAircraft(ac)) {
     return false;
   }
   return s_hide_non_alerted || trafficClass(ac) == TrafficClass::Airline;

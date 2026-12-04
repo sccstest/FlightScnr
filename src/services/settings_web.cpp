@@ -989,12 +989,27 @@ void handleSettingsPage() {
   appendToggle(page, kSettingsPageCap, &used, "alert_ga",
                "Alert on private planes",
                services::alert::privateAlertEnabled());
-  appendToggle(page, kSettingsPageCap, &used, "alert_appr",
-               "Alert when a plane is about to pass overhead (within 2 mi, in the next 3 min), "
-               "not when it first appears",
+  // The alert zone's numbers come from config.h, so the page always says what the radar
+  // does.
+  char zone_mi[12];
+  char zone_ft[16];
+  snprintf(zone_mi, sizeof(zone_mi), "%g mi", static_cast<double>(config::kAlertMaxMiles));
+  if (config::kAlertMaxAltFt >= 1000) {
+    snprintf(zone_ft, sizeof(zone_ft), "%d,%03d ft", config::kAlertMaxAltFt / 1000,
+             config::kAlertMaxAltFt % 1000);
+  } else {
+    snprintf(zone_ft, sizeof(zone_ft), "%d ft", config::kAlertMaxAltFt);
+  }
+  char zone_label[200];
+  snprintf(zone_label, sizeof(zone_label),
+           "Alert early: as soon as a plane will pass within %s in the next %d min "
+           "(off: when it is within %s)",
+           zone_mi, static_cast<int>(services::alert::kOverheadLeadSec / 60.0f), zone_mi);
+  appendToggle(page, kSettingsPageCap, &used, "alert_appr", zone_label,
                services::alert::alertOnApproachEnabled());
-  appendToggle(page, kSettingsPageCap, &used, "alert_ovh",
-               "Overhead alert (any plane below 10,000 ft about to pass overhead)",
+  snprintf(zone_label, sizeof(zone_label),
+           "Overhead alert (any plane below %s about to pass within %s)", zone_ft, zone_mi);
+  appendToggle(page, kSettingsPageCap, &used, "alert_ovh", zone_label,
                services::alert::overheadAnyEnabled());
 #if defined(FLIGHTSCNR_BOARD_WAVESHARE_P4_4C)
   appendToggle(page, kSettingsPageCap, &used, "alert_notbl",
@@ -1002,6 +1017,12 @@ void handleSettingsPage() {
                "tankers, Air Force One, 747s, A380, Beluga...)",
                services::alert::notableAlertEnabled());
 #endif
+  snprintf(zone_label, sizeof(zone_label),
+           "<p class=\"hint\">Chimes, the ring and blinking planes only come for a plane "
+           "in the air below %s within %s of home. Emergencies alert anywhere on the "
+           "radar.</p>",
+           zone_ft, zone_mi);
+  appendRaw(page, kSettingsPageCap, &used, zone_label);
   appendToggle(page, kSettingsPageCap, &used, "type_colors",
                "Color planes by type (red military, blue helicopter, white private)",
                services::alert::typeColorsEnabled());

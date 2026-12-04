@@ -354,8 +354,13 @@ void formatRow(Row row, char* out, size_t len) {
       snprintf(out, len, "Private planes: %s", onOff(services::alert::privateAlertEnabled()));
       break;
     case Row::When:
-      snprintf(out, len, "Alert when: %s",
-               services::alert::alertOnApproachEnabled() ? "overhead" : "entering");
+      // overhead: predicted to pass within the alert zone soon; otherwise: inside it now.
+      if (services::alert::alertOnApproachEnabled()) {
+        snprintf(out, len, "Alert when: overhead");
+      } else {
+        snprintf(out, len, "Alert when: within %g mi",
+                 static_cast<double>(config::kAlertMaxMiles));
+      }
       break;
     case Row::OverheadAny:
       snprintf(out, len, "Overhead alert: %s", onOff(services::alert::overheadAnyEnabled()));

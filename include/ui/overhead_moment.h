@@ -10,8 +10,9 @@
  *
  * This is the timing only, no drawing and no aircraft data, so it runs in the native
  * tests. The radar offers each low plane that will pass overhead
- * (services::alert::lowOverheadPass(), the same 2 mi / 10,000 ft rules as the
- * "Overhead (any)" alert) on every poll, and asks each plane's level when it draws.
+ * (services::alert::lowOverheadPass(): the alert zone, config::kAlertMaxMiles and
+ * kAlertMaxAltFt, like the "Overhead (any)" alert) on every poll, and asks each plane's
+ * level when it draws.
  * A moment is timed so the icon is fully grown at the closest approach, and comes
  * once per pass.
  */

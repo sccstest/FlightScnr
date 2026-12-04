@@ -162,15 +162,22 @@ same tiles, zoom, projection, rotation and color adjustments. It writes
   and heading lines.
   ALT (feet, default 6500; `GND` = on the ground, shown only when the altitude floor
   is off). Height shadows: below 3,000 ft, 3,000-14,999, 15,000-29,999 and 30,000 up
-  each sit differently; a plane at or below 10,000 ft passing within 2 mi of home gets
-  the overhead moment, e.g. `--fake-plane 0:A320:TEST1::0:270:4:90:180::::::2500`.
-  ALT also puts it above or below a cloud base (`--metar`). BEARING 0 with MILES 1 and
-  HEADING 90 starts it right over home (the 1 mi offset cancels out); add a TURN to keep
-  it circling there.
+  each sit differently. ALT also puts it above or below a cloud base (`--metar`).
+  BEARING 0 with MILES 1 and HEADING 90 starts it right over home (the 1 mi offset
+  cancels out); add a TURN to keep it circling there.
+  The straight path passes `|MILES * sin(BEARING - HEADING) + 1|` miles from home.
+  **Alert zone** (`config::kAlertMaxMiles` / `kAlertMaxAltFt`, 1 mi and 5,000 ft):
+  chimes, the edge ring, blinking icons, the notable alarm and the overhead moment
+  only come for a plane in the air below 5,000 ft that is within 1 mi of home (or,
+  with "Alert when: overhead", predicted to pass within 1 mi in the next 3 min; 5 min
+  for the notable alarm). Emergency squawks alert anywhere on the radar. The `[alert]`
+  log lines show the distance and closest approach of each plane that fired.
+  Example: `--fake-plane 0:C172:N123AB::0:270:10:89:200::::::3000` passes 0.83 mi
+  from home at 3,000 ft (alerts); `...:270:10:93:200::::::3000` passes 1.52 mi off and
+  `...:270:10:89:200::::::6000` is too high (neither alerts).
   Example: `--fake-plane 0:B738:SWA1234::0:200:12:20:250::4512:-1200:KTPA-KBWI`.
-  Example: `--fake-plane 0:P3:NOAA42:N42RF` (a Hurricane Hunter about to pass 1 mi
-  from home); `--fake-plane 0:A124:ADB3171:UR-82008:0:0:12:0:300` (a very rare type
-  flying away, which alarms on first sight).
+  Example: `--fake-plane 0:P3:NOAA42:N42RF:0:270:15:89:240::::::3000` (a Hurricane
+  Hunter about to pass 0.74 mi from home at 3,000 ft: the notable alarm).
   Example: `--fake-plane 0:R44:N77HX::0:0:1:90:40:::::10:500` (a helicopter circling
   over home at 500 ft).
 - `--fake-feed` answers every adsb.fi request on the PC with only the `--fake-plane`

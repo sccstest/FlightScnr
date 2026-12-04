@@ -146,6 +146,15 @@ constexpr bool kFactoryAlertNotable = false;
 constexpr uint8_t kFactoryBasemapStyle = 0;  // dark
 #endif
 
+/** Alert zone, the one place for these two numbers. An aircraft alert (chime, edge ring
+ *  and blinking icon) only comes for a plane that is airborne, below kAlertMaxAltFt, and
+ *  within kAlertMaxMiles of home horizontally: now, or with "Alert when: overhead"
+ *  predicted to pass that close in the next 3 min (5 min for the notable alarm). The
+ *  overhead moment uses the same zone. Emergency squawks are the one exception: they
+ *  alert anywhere on the radar. (The overhead sign has its own, wider numbers above.) */
+constexpr float kAlertMaxMiles = 1.0f;
+constexpr int kAlertMaxAltFt = 5000;
+
 /** ADS-B poll interval (adsb.fi public limit ~1 req/s).
  *  The fetch worker is pinned to core 0 and the render loop is decoupled, so a
  *  faster poll no longer stutters the sweep. Effective blip refresh is
