@@ -188,7 +188,10 @@ void panelScanoutChanged(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
   p4rot::markChanged(x0, y0, x1, y1);
 }
 
-void panelSync() { p4rot::sync(); }
+void panelSync() {
+  p4rot::sync();
+  p4scan::poll();
+}
 
 void panelRedirectWrites(uint16_t* buf) {
   if (s_bus != nullptr) {

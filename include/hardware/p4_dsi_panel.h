@@ -218,4 +218,13 @@ uint32_t turnCount();
 void takeStats(uint32_t* avg_us, uint32_t* max_us);
 }  // namespace p4rot
 
+namespace p4scan {
+/** Frames since boot in which the scan-out ran out of pixels (PSRAM too busy); each
+ *  shows as a dark line or band. 0 when VSYNC events are not available. */
+uint32_t underrunFrames();
+/** Log "[dsi] scan-out underrun" when the count went up (at most once a second).
+ *  Call from the loop. */
+void poll();
+}  // namespace p4scan
+
 #endif  // FLIGHTSCNR_BOARD_WAVESHARE_P4_4C

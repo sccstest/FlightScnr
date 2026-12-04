@@ -19,6 +19,8 @@
 #if !defined(FLIGHTSCNR_SIM)
 #include <driver/ppa.h>
 #include <esp_heap_caps.h>
+#include <hal/axi_icm_ll.h>
+#include <hal/mipi_dsi_brg_ll.h>
 #endif
 
 #include <algorithm>
@@ -273,7 +275,20 @@ namespace {
 SemaphoreHandle_t s_vsync_sem = nullptr;
 
 #if !defined(FLIGHTSCNR_SIM)
+// Scan-out underruns: frames in which the DSI bridge's pixel FIFO ran dry because
+// PSRAM was too busy to feed it, so the bridge sent its "reserved" pixel instead
+// (0x3FFF by default, a bright colour, seen as a white flash). The bridge's own underrun interrupt
+// only prints to the UART console, so once VSYNC events work it is switched off and
+// the sticky raw flag is read here, once per frame (setupScanout()).
+constexpr uint32_t kBrgUnderrunBit = 1U << 0;  // DSI_BRG_UNDERRUN_INT_{ENA,RAW,CLR}
+volatile uint32_t s_underrun_frames = 0;
+bool s_underrun_polled = false;
+
 IRAM_ATTR bool onDpiVsync(esp_lcd_panel_handle_t, esp_lcd_dpi_panel_event_data_t*, void*) {
+  if (s_underrun_polled && (MIPI_DSI_BRIDGE.int_raw.val & kBrgUnderrunBit) != 0) {
+    MIPI_DSI_BRIDGE.int_clr.val = kBrgUnderrunBit;
+    s_underrun_frames = s_underrun_frames + 1;
+  }
   BaseType_t woken = pdFALSE;
   if (s_vsync_sem != nullptr) {
     xSemaphoreGiveFromISR(s_vsync_sem, &woken);
@@ -292,6 +307,48 @@ bool IRAM_ATTR onDpiFrameDone(esp_lcd_panel_handle_t, esp_lcd_dpi_panel_event_da
 
 /** Longest a frame may run without showing anything (blocking loops inside loop()). */
 constexpr unsigned long kMaxUnpresentedMs = 50;
+
+#if !defined(FLIGHTSCNR_SIM)
+/**
+ * Keep the scan-out fed. Call once, after esp_lcd_panel_init() has started the video
+ * stream. Plain register writes on the SoC side (DSI bridge, AXI interconnect): no DCS
+ * traffic, so the "no DCS reads after video start" rule is kept.
+ *
+ * The scan-out (DW-GDMA, ~136 MB/s from PSRAM at 80 MHz) shares PSRAM with the PPA
+ * and JPEG engines (2D-DMA) and the CPU caches, and every AXI master starts at the
+ * same arbitration priority (0). On the turned panel each screen-effect frame is a
+ * full-screen PPA blend plus a full-screen PPA 90-degree turn, and opening a flight
+ * runs up to three crossfades (open, photo, route) while the photo is fetched and
+ * decoded. That can starve the bridge FIFO: the result is a light frame or band.
+ *  1. Give the scan-out's DW-GDMA read channel the highest priority on the AXI
+ *     interconnect, so it is served first when it asks (it only takes what the
+ *     panel needs, so nobody else is starved).
+ *  2. Make the bridge's underrun pixel black instead of its bright default, so any underrun
+ *     left over is a dark line on a dark screen, not a white flash.
+ *  3. Count underruns (onDpiVsync) for the [diag] line and a "[dsi] underrun" log.
+ */
+void setupScanout(bool vsync_events) {
+  constexpr uint32_t kScanoutReadPriority = 15;  // 4-bit fields; 0 is the default
+  AXI_ICM.mst_arb_priority_reg0.reg_gdma_mst1_priority = kScanoutReadPriority;
+  AXI_ICM.mst_arb_priority_reg0.reg_gdma_mst2_priority = kScanoutReadPriority;
+  AXI_ICM.mst_arqos_reg0.reg_gdma_mst1_arqos = kScanoutReadPriority;
+  AXI_ICM.mst_arqos_reg0.reg_gdma_mst2_arqos = kScanoutReadPriority;
+
+  MIPI_DSI_BRIDGE.dpi_rsv_dpi_data.dpi_rsv_data = 0;
+  mipi_dsi_brg_ll_update_dpi_config(&MIPI_DSI_BRIDGE);
+
+  if (vsync_events) {
+    // The IDF bridge ISR only prints underruns to the UART (not the USB log). Take
+    // the flag over: masked here, the raw bit still latches and is read per frame.
+    mipi_dsi_brg_ll_enable_interrupt(&MIPI_DSI_BRIDGE, kBrgUnderrunBit, false);
+    MIPI_DSI_BRIDGE.int_clr.val = kBrgUnderrunBit;
+    s_underrun_polled = true;
+  }
+  Serial.printf("DSI: scan-out priority %lu, underrun pixel black, underrun count %s\n",
+                static_cast<unsigned long>(kScanoutReadPriority),
+                vsync_events ? "on" : "off (no VSYNC events)");
+}
+#endif
 
 }  // namespace
 
@@ -695,6 +752,34 @@ uint16_t* start(uint16_t* panel_fb, int w, int h, uint8_t quarter_turns) {
 
 }  // namespace p4rot
 
+namespace p4scan {
+
+uint32_t underrunFrames() {
+#if !defined(FLIGHTSCNR_SIM)
+  return s_underrun_frames;
+#else
+  return 0;
+#endif
+}
+
+void poll() {
+#if !defined(FLIGHTSCNR_SIM)
+  // At most one line a second, so a burst of bad frames cannot flood the log.
+  static uint32_t s_logged = 0;
+  static unsigned long s_logged_ms = 0;
+  const uint32_t n = s_underrun_frames;
+  if (n == s_logged || millis() - s_logged_ms < 1000UL) {
+    return;
+  }
+  Serial.printf("[dsi] scan-out underrun: %lu frame(s) since last report, %lu since boot\n",
+                static_cast<unsigned long>(n - s_logged), static_cast<unsigned long>(n));
+  s_logged = n;
+  s_logged_ms = millis();
+#endif
+}
+
+}  // namespace p4scan
+
 bool Arduino_P4Dsi::waitVsync(uint32_t timeout_ms) {
   if (s_vsync_sem == nullptr) {
     return false;
@@ -924,6 +1009,7 @@ void Arduino_P4Dsi::tftInit() {
       s_vsync_sem = nullptr;
     }
   }
+  setupScanout(s_vsync_sem != nullptr);
 #endif
 
   void* fb = nullptr;
