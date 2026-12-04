@@ -462,8 +462,11 @@ void logDiagLine(const char* tag, unsigned long diag_ivl_ms = config::kDiagLogIn
   snprintf(turn_buf, sizeof(turn_buf), "%s/%lu/%luus/%luus", p4rot::modeName(),
            static_cast<unsigned long>(p4rot::turnCount()),
            static_cast<unsigned long>(turn_avg_us), static_cast<unsigned long>(turn_max_us));
+  // Scan-out underrun frames since boot (should stay 0; see p4scan).
+  const unsigned long scan_under = static_cast<unsigned long>(p4scan::underrunFrames());
 #else
   const char* turn_buf = "off";
+  const unsigned long scan_under = 0;
 #endif
 
   Serial.printf(
@@ -473,7 +476,7 @@ void logDiagLine(const char* tag, unsigned long diag_ivl_ms = config::kDiagLogIn
       "tz_auto=%d tz_resolved=%d tz_busy=%d "
       "https=%d idle=%d hold=%d idle_clk=%d full_draw=%d route_wkr=%d route_pause=%d "
       "sweep_gap=%lums sweep_fps=%u bg=%d ct=%d base=%d detail_sp=%d slow_loops=%u stk_loop=%u "
-      "stk_adsb=%u loop_max=%lums lfs=%s turn=%s\n",
+      "stk_adsb=%u loop_max=%lums lfs=%s turn=%s under=%lu\n",
       tag, hours, mins, ESP.getFreeHeap(), ESP.getMinFreeHeap(), g_diag_interval_min_heap,
       ESP.getMaxAllocHeap(), heap_caps_get_free_size(MALLOC_CAP_SPIRAM), wifi_up ? "up" : "down",
       rssi, screenName(g_screen), g_radar_visible ? 1 : 0,
@@ -492,7 +495,7 @@ void logDiagLine(const char* tag, unsigned long diag_ivl_ms = config::kDiagLogIn
       sweep_gap_ms, sweep_fps, ui::radarDisplayDebugBgReady() ? 1 : 0,
       ui::radarDisplayDebugContentReady() ? 1 : 0, ui::radarDisplayDebugContentBaseValid() ? 1 : 0,
       ui::flightDetailSpriteReady() ? 1 : 0, g_diag_slow_loops, loop_stack,
-      services::adsb::fetchTaskStackFreeBytes(), g_loop_max_ms, lfs_buf, turn_buf);
+      services::adsb::fetchTaskStackFreeBytes(), g_loop_max_ms, lfs_buf, turn_buf, scan_under);
 
   // loop_max resets at the end of this pass, after it has been measured (loop()).
   g_diag_loop_stats_reset_pending = true;
